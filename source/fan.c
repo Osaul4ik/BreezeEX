@@ -59,6 +59,17 @@ void fan_read(fan_sample *out) {
     }
 }
 
+int fan_read_temp_c(void) {
+    int t = 0;
+    if (sceKernelGetCpuTemperature && sceKernelGetCpuTemperature(&t) == 0 && t > 0 && t < 150)
+        return t;
+    t = 0;
+    if (sceKernelGetSocSensorTemperature && sceKernelGetSocSensorTemperature(0, &t) == 0 &&
+        t > 0 && t < 150)
+        return t;
+    return -1;
+}
+
 /* Plain syscalls only: also used from the crash handler and the guard. */
 static int icc_ioctl(unsigned long req, unsigned char *buf) {
     int fd = open(ICC_FAN_DEV, O_RDONLY, 0);

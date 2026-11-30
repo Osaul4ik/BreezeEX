@@ -22,6 +22,7 @@ typedef struct app_state {
     int console_min;      /* console's own minimum fan %, measured; -1 unknown */
     fan_channel ch[FAN_CHANNELS]; /* servo channels, read every 2 s */
     int last_c256;        /* Breeze's last fan write still in place, -1 none */
+    int plateau_holding;  /* 1 while the plateau fan is in charge */
 } app_state;
 
 void app_state_init(app_state *st);
@@ -33,6 +34,11 @@ void app_unlock(app_state *st);
  * replaced it, leave it. Returns 1 restored, 0 the fan was not Breeze's, -1
  * failed (the record stays, for a retry). Call with st->lock held. */
 int fc_fan_restore_locked(app_state *st);
+
+/* Switch all logging on or off (the config's log setting). The first call (at
+ * start) is silent; later, turning it off writes one last line first and
+ * turning it on writes the first one. */
+void fc_log_set_enabled(int on);
 
 void fc_log_open(void);
 void fc_log_close(void);

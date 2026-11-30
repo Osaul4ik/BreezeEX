@@ -68,17 +68,30 @@
 #define FC_JUMP_MINUTES 30
 #define FC_JUMP_BUCKET_TICKS 60 /* one control tick is ~1 s */
 #define FC_JUMP_MIN_C 4
-/* Plateau hold. Pausing a game drops the temp from the gaming range into
+/* Plateau. Pausing a game drops the temp from the gaming range into
  * FC_PLATEAU_LO_C..FC_PLATEAU_HI_C. Once the temp has held FC_PLATEAU_HI_C or
  * more for FC_PLATEAU_ARM_TICKS in a row (a single noisy reading never arms
- * it), the target (the ICC setting) written at that point stays frozen for as
- * long as the temp stays under HI, so unpausing lands on the same fan speed
- * instead of overshooting. It lets go when the temp is back at/over HI
- * (resume) or falls under LO - FC_PLATEAU_LO_HYST_C: a pause settles right
- * around LO, and an exit exactly at LO would flap there. After the bottom exit
- * it only arms again from above. Reaching the band from below (50 -> 60 -> 70)
- * never holds. 0 turns it off. */
+ * it), the target (the ICC setting) written at that point is remembered. As
+ * long as the temp then stays under HI, the fan is steered to a fixed
+ * duty, the plateau fan (plateau_pct in the config, FC_PLATEAU_DEF_PCT by
+ * default), instead of the curve. The moment the temp is back at/over HI
+ * (resume), the remembered target is written again, so unpausing lands on
+ * the same fan speed instead of overshooting.
+ * While it holds, the temperature is read FC_PLATEAU_FAST_HZ times a second
+ * (everything else stays at once a second) so the resume is seen within a
+ * quarter of a second, before the ICC answers the jump with a fan spike.
+ * It lets go when the temp is back at/over HI or falls under
+ * LO - FC_PLATEAU_LO_HYST_C: a pause settles right around LO, and an exit
+ * exactly at LO would flap there. After the bottom exit it only arms again
+ * from above. Reaching the band from below (50 -> 60 -> 70) never holds.
+ * Switched on/off, the fan % and the logging are config settings (web panel,
+ * breeze.conf: plateau, plateau_pct, plateau_log). FC_PLATEAU_HOLD 0 compiles
+ * the feature out. */
 #define FC_PLATEAU_HOLD 1
+#define FC_PLATEAU_DEF_ON 1
+#define FC_PLATEAU_DEF_PCT 28
+#define FC_PLATEAU_DEF_LOG 1
+#define FC_PLATEAU_FAST_HZ 4 /* temperature reads per second while holding */
 #define FC_PLATEAU_HI_C 70
 #define FC_PLATEAU_LO_C 60
 #define FC_PLATEAU_LO_HYST_C 3
@@ -106,6 +119,9 @@ typedef struct curve_config {
     int enabled;     /* custom curve active */
     int web_enabled; /* embedded web panel */
     int web_port;
+    int plateau;     /* plateau fan on */
+    int plateau_pct; /* fan duty held on the plateau, FC_FAN_MIN_PCT..100 */
+    int plateau_log; /* log the plateau */
     int points_count;
     curve_point points[FC_CURVE_MAX_POINTS]; /* ascending by temp after sanitize */
     char token[FC_TOKEN_LEN + 1]; /* required on web panel POSTs */

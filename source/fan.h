@@ -8,6 +8,10 @@ typedef struct fan_sample {
 
 void fan_read(fan_sample *out);
 
+/* Only the temperature (CPU, else the SoC sensor), for the fast plateau
+ * poll: no fan duty read. -1 when unavailable. */
+int fan_read_temp_c(void);
+
 /* The ICC fan controller runs four servo channels; each has a target and
  * asks for a duty, and the fan runs at the highest ask. Channel 0 is the
  * CPU/APU one Breeze steers. Its object (28 bytes) is read with 8F08 and

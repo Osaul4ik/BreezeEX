@@ -60,6 +60,9 @@ int fc_config_save(const curve_config *c) {
     fprintf(f, "enabled=%d\n", c->enabled);
     fprintf(f, "web_enabled=%d\n", c->web_enabled);
     fprintf(f, "web_port=%d\n", c->web_port);
+    fprintf(f, "plateau=%d\n", c->plateau);
+    fprintf(f, "plateau_pct=%d\n", c->plateau_pct);
+    fprintf(f, "plateau_log=%d\n", c->plateau_log);
     fprintf(f, "preset=%s\n", c->preset);
     fprintf(f, "token=%s\n", c->token);
     for (int i = 0; i < c->points_count; i++)
@@ -98,6 +101,12 @@ int fc_config_load(curve_config *c) {
             c->web_enabled = atoi(p + 12);
         } else if (!strncmp(p, "web_port=", 9)) {
             c->web_port = atoi(p + 9);
+        } else if (!strncmp(p, "plateau_pct=", 12)) {
+            c->plateau_pct = atoi(p + 12);
+        } else if (!strncmp(p, "plateau_log=", 12)) {
+            c->plateau_log = atoi(p + 12);
+        } else if (!strncmp(p, "plateau=", 8)) {
+            c->plateau = atoi(p + 8);
         } else if (!strncmp(p, "preset=", 7)) {
             char raw[FC_PRESET_NAME_MAX * 2 + 1];
             snprintf(raw, sizeof raw, "%s", p + 7);

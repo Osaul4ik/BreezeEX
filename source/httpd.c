@@ -121,6 +121,7 @@ static void handle_state(int fd) {
     int desired = -1;
     int floor_state = 0;
     int cmin;
+    int plat_hold;
     fan_channel ch[FAN_CHANNELS];
     char buf[1536], a[16], b[16];
     size_t off = 0;
@@ -130,6 +131,7 @@ static void handle_state(int fd) {
     s = g_state->sample;
     setp = g_state->current_setpoint; /* 1/256 C */
     cmin = g_state->console_min;
+    plat_hold = g_state->plateau_holding;
     memcpy(ch, g_state->ch, sizeof ch);
     app_unlock(g_state);
 
@@ -145,11 +147,13 @@ static void handle_state(int fd) {
     catf(buf, sizeof buf, &off,
          "{\"ver\":\"%s\",\"enabled\":%d,\"web_enabled\":%d,\"web_port\":%d,"
          "\"cpu\":%d,\"soc\":%d,\"duty\":%d,\"desired\":%d,\"target\":%s,"
-         "\"stock\":%s,\"floor\":%d,\"min\":%d,\"preset\":\"%s\",\"ch\":[",
+         "\"stock\":%s,\"floor\":%d,\"min\":%d,\"preset\":\"%s\","
+         "\"plat\":%d,\"plat_pct\":%d,\"plat_log\":%d,\"plat_hold\":%d,\"ch\":[",
          FC_PLUGIN_VERSION, cfg.enabled ? 1 : 0, cfg.web_enabled ? 1 : 0,
          cfg.web_port, s.cpu_c, s.soc_c, s.duty_pct, desired,
          c256_str(setp, a, sizeof a), c256_str(fan_stock_c256(), b, sizeof b),
-         floor_state, cmin, cfg.preset);
+         floor_state, cmin, cfg.preset, cfg.plateau ? 1 : 0, cfg.plateau_pct,
+         cfg.plateau_log ? 1 : 0, plat_hold ? 1 : 0);
     /* per servo channel: [target C, temperature C, duty %] */
     for (int i = 0; i < FAN_CHANNELS; i++) {
         char t[16], u[16];
@@ -261,6 +265,12 @@ static int apply_form(const char *body) {
             cfg.web_enabled = atoi(val) ? 1 : 0;
         } else if (!strcmp(key, "web_port")) {
             cfg.web_port = atoi(val);
+        } else if (!strcmp(key, "plateau")) {
+            cfg.plateau = atoi(val) ? 1 : 0;
+        } else if (!strcmp(key, "plateau_pct")) {
+            cfg.plateau_pct = atoi(val);
+        } else if (!strcmp(key, "plateau_log")) {
+            cfg.plateau_log = atoi(val) ? 1 : 0;
         } else if (!strcmp(key, "preset")) {
             fc_preset_name_clean(target, val, sizeof target);
             has_target = 1;

@@ -7,6 +7,12 @@
 #include <unistd.h>
 
 #define C256(c) ((c) * 256) /* whole degrees -> 1/256 C */
+/* Plateau lines go to the log only when the panel's plateau log is on. */
+#define PLOG(on, ...) \
+    do { \
+        if (on) \
+            fc_log(__VA_ARGS__); \
+    } while (0)
 
 volatile sig_atomic_t g_running = 1;
 
@@ -149,8 +155,9 @@ static void plat_hold_reset(plat_hold *h) {
     h->target = -1;
 }
 
-/* One call per tick with the raw temp. 1 = freeze the target at h->target. */
-static int plat_hold_update(plat_hold *h, int temp_raw) {
+/* One call per tick with the raw temp. 1 = the plateau fan is in charge;
+ * h->target is the target to put back when it ends at/over HI. */
+static int plat_hold_update(plat_hold *h, int temp_raw, int log_on) {
     if (temp_raw >= FC_PLATEAU_HI_C) {
         if (h->hi_n < FC_PLATEAU_ARM_TICKS)
             h->hi_n++;
@@ -164,11 +171,11 @@ static int plat_hold_update(plat_hold *h, int temp_raw) {
     int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0;
     if (hold) {
         if (++h->held_n == FC_PLATEAU_LOG_TICKS)
-            fc_log("ctl: plateau hold on (temp %dC, target %d.%02dC)", temp_raw,
-                   h->target / 256, (h->target % 256) * 100 / 256);
+            PLOG(log_on, "ctl: plateau on (temp %dC, resume target %d.%02dC)", temp_raw,
+                 h->target / 256, (h->target % 256) * 100 / 256);
     } else {
         if (h->held_n >= FC_PLATEAU_LOG_TICKS)
-            fc_log("ctl: plateau hold off after %d s (temp %dC)", h->held_n, temp_raw);
+            PLOG(log_on, "ctl: plateau off after %d s (temp %dC)", h->held_n, temp_raw);
         h->held_n = 0;
     }
     h->holding = hold;
@@ -225,6 +232,9 @@ void *fc_control_loop(void *arg) {
 #if FC_PLATEAU_HOLD
     plat_hold ph;
     plat_hold_reset(&ph);
+    int plat_fast = 0; /* the plateau fan held last tick: poll the temp fast */
+    int plat_on = FC_PLATEAU_DEF_ON, plat_pct = FC_PLATEAU_DEF_PCT;
+    int plat_log = FC_PLATEAU_DEF_LOG;
 #endif
     int retry_logged = 0;
 
@@ -237,7 +247,40 @@ void *fc_control_loop(void *arg) {
                fan_stock_c256() / 256, (fan_stock_c256() % 256) * 100 / 256);
 
     while (g_running) {
-        sleep(1);
+#if FC_PLATEAU_HOLD
+        if (plat_fast) {
+            /* Plateau: only the temperature, FC_PLATEAU_FAST_HZ times a
+             * second, for one second. At/over HI (the game resumed) the
+             * remembered target goes back at once, before the ICC answers
+             * the jump with a fan spike; the full tick below follows. */
+            for (int i = 0; i < FC_PLATEAU_FAST_HZ && g_running; i++) {
+                usleep(1000000 / FC_PLATEAU_FAST_HZ);
+                int t = fan_read_temp_c();
+                if (t < FC_PLATEAU_HI_C || ph.target < 0 || target == ph.target)
+                    continue;
+                int still_on, rc = 0;
+                app_lock(st);
+                still_on = st->cfg.enabled && !st->stopping;
+                if (still_on) {
+                    fc_lock_note_target(ph.target);
+                    rc = fan_set_target_c256(ph.target);
+                    st->current_setpoint = rc == 0 ? ph.target : -1;
+                    if (rc == 0)
+                        st->last_c256 = ph.target;
+                    else
+                        fc_lock_note_failed(st->last_c256);
+                }
+                app_unlock(st);
+                if (still_on && rc == 0) {
+                    target = ph.target;
+                    PLOG(plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", t,
+                         target / 256, (target % 256) * 100 / 256);
+                }
+                break;
+            }
+        } else
+#endif
+            sleep(1);
         if (!g_running)
             break;
 
@@ -248,8 +291,15 @@ void *fc_control_loop(void *arg) {
         app_lock(st);
         st->sample = s;
         enabled = st->cfg.enabled;
-        if (!enabled)
+#if FC_PLATEAU_HOLD
+        plat_on = st->cfg.plateau;
+        plat_pct = st->cfg.plateau_pct;
+        plat_log = st->cfg.plateau_log;
+#endif
+        if (!enabled) {
             st->current_setpoint = -1;
+            st->plateau_holding = 0;
+        }
         int temp_raw = s.cpu_c >= 0 ? s.cpu_c : s.soc_c;
         /* Same "wants" the panel shows live (curve at the raw temp). */
         int hist_want = enabled && temp_raw > 0 ? fc_evaluate(&st->cfg, temp_raw)
@@ -304,6 +354,7 @@ void *fc_control_loop(void *arg) {
             dip_hold = 0;
 #if FC_PLATEAU_HOLD
             plat_hold_reset(&ph);
+            plat_fast = 0;
 #endif
             /* Curve off but a target of Breeze's still noted: the restore
              * failed. Retried every tick until it is done. */
@@ -320,8 +371,12 @@ void *fc_control_loop(void *arg) {
                 retry_logged = r < 0;
             continue;
         }
-        if (temp_raw < 0)
+        if (temp_raw < 0) {
+#if FC_PLATEAU_HOLD
+            plat_fast = 0;
+#endif
             continue;
+        }
 
         /* ~4 s time constant. Only used to ignore dips: the demand takes the
          * larger of raw and smoothed temperature, so a rise is seen at once
@@ -352,10 +407,42 @@ void *fc_control_loop(void *arg) {
         } else if (dip_hold > 0)
             dip_hold--;
 
+#if FC_PLATEAU_HOLD
+        /* Plateau (see curve.h). Switched off in the panel: forget it. */
+        int was_holding = ph.holding;
+        int plat_frozen = 0;
+        if (plat_on) {
+            plat_frozen = plat_hold_update(&ph, temp_raw, plat_log);
+        } else {
+            if (ph.held_n >= FC_PLATEAU_LOG_TICKS)
+                PLOG(plat_log, "ctl: plateau switched off after %d s", ph.held_n);
+            plat_hold_reset(&ph);
+        }
+        /* The game resumed and the fast poll did not catch it: the
+         * remembered target goes back now. */
+        if (was_holding && temp_raw >= FC_PLATEAU_HI_C && ph.target >= 0 && target >= 0 &&
+            target != ph.target) {
+            target = ph.target;
+            PLOG(plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", temp_raw,
+                 target / 256, (target % 256) * 100 / 256);
+        }
+        if (was_holding != plat_frozen) {
+            app_lock(st);
+            st->plateau_holding = plat_frozen;
+            app_unlock(st);
+        }
+        plat_fast = plat_frozen;
+#endif
+
         int want;
         app_lock(st);
         want = fc_evaluate(&st->cfg, temp);
         app_unlock(st);
+#if FC_PLATEAU_HOLD
+        /* When the plateau ends, the demand starts over from the curve. */
+        if (!plat_frozen && was_holding)
+            desired = -1;
+#endif
 
         /* Desired duty: move up immediately, back off only when persistent.
          * Any run of 3 lower readings counts, not 3 identical ones: an
@@ -381,6 +468,16 @@ void *fc_control_loop(void *arg) {
             pending = -1;
             pending_n = 0;
         }
+
+#if FC_PLATEAU_HOLD
+        /* On the plateau the duty to reach is the plateau fan, at once, not
+         * the curve. */
+        if (plat_frozen) {
+            desired = plat_pct;
+            pending = -1;
+            pending_n = 0;
+        }
+#endif
 
         /* Control runs on the median of the last 7 duty samples, not the raw
          * reading (see median_duty). 7 covers excursions up to 3 s. */
@@ -422,9 +519,6 @@ void *fc_control_loop(void *arg) {
 
         /* Targets are in 1/256 C (the ICC takes 8.8 fixed point: byte 4 is
          * the fraction), so steps can be a fraction of a degree. */
-#if FC_PLATEAU_HOLD
-        int plat_frozen = plat_hold_update(&ph, temp_raw);
-#endif
         int new_target;
         if (temp_raw >= FC_SAFETY_TEMP_C) {
             new_target = C256(FC_SAFETY_TARGET_C);
@@ -516,6 +610,20 @@ void *fc_control_loop(void *arg) {
                     cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
                 }
             }
+#if FC_PLATEAU_HOLD
+            /* Entering the plateau: put the target where the model gives the
+             * plateau fan at the temp as it is now (the smoothed temp still
+             * remembers the game), then let the steps correct it. */
+            if (plat_frozen && !was_holding) {
+                int ffp = C256(temp_raw + 1);
+                if (cmin >= 0 && plat_pct > cmin)
+                    ffp = C256(temp_raw) - (plat_pct - cmin) * 256 * 16 / gain_x16;
+                new_target = ffp;
+                cooldown = FC_CTL_COOLDOWN_TICKS;
+                PLOG(plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, console min %d%%)",
+                     plat_pct, duty_f, temp_raw, cmin);
+            }
+#endif
             /* No temp-relative clamping: a target above the current temp is
              * already "no action" (quietest). Clamping it down to follow a
              * dipping temp would FORCE cooling during dips - exactly wrong. */
@@ -528,6 +636,11 @@ void *fc_control_loop(void *arg) {
             int plat_c = plateau_c(&plat);
             int guarded = plat_c > 0 && plat_c < FC_SAFETY_TEMP_C &&
                           temp_raw <= plat_c - FC_JUMP_MIN_C && cmin >= 0;
+#if FC_PLATEAU_HOLD
+            /* The plateau fan has its own landing (the remembered target). */
+            if (plat_frozen)
+                guarded = 0;
+#endif
             if (guarded) {
                 int want_p;
                 app_lock(st);
@@ -557,12 +670,10 @@ void *fc_control_loop(void *arg) {
             if (new_target < C256(FC_TARGET_MIN_C))
                 new_target = C256(FC_TARGET_MIN_C);
 #if FC_PLATEAU_HOLD
-            /* Plateau hold (see curve.h): remember the target while at/over HI,
-             * keep exactly that one while the temp sits in the band below it. */
-            if (temp_raw >= FC_PLATEAU_HI_C)
+            /* Plateau (see curve.h): remember the target while at/over HI,
+             * to put it back when the temp returns there from the band. */
+            if (plat_on && temp_raw >= FC_PLATEAU_HI_C)
                 ph.target = new_target;
-            else if (plat_frozen)
-                new_target = ph.target;
 #endif
         }
 
