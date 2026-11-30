@@ -85,6 +85,55 @@ static int reset_seen(int c256, int tick) {
     return s_seen_n >= 2 && c256 != fan_stock_saved() ? 2 : 1;
 }
 
+/* ICC gain from one settled sample of channel 0: the servo adds duty above
+ * the console's minimum in proportion to how far its filtered temperature is
+ * over its target. Returns % per C in 1/16 units, -1 when the sample says
+ * nothing (servo idle at its floor, saturated, or hardly over target). A
+ * high gain needs under 1 C of excess for the duty it gives, so the excess
+ * floor is low and `extra` (>= 4 %, above the 1 % duty resolution) is what
+ * guards against noise. */
+static int gain_sample_x16(const fan_channel *c, int duty_pct, int floor_pct) {
+    if (c->target_c256 < 0 || c->temp_c256 < 0 || floor_pct < 0)
+        return -1;
+    int over = c->temp_c256 - c->target_c256; /* 1/256 C */
+    int extra = duty_pct - floor_pct;         /* % */
+    if (over < C256(1) / 4 || over > C256(15) || extra < 4 || duty_pct > 95)
+        return -1;
+    return (int)((int64_t)extra * 16 * 256 / over);
+}
+
+#if FC_JUMP_GUARD
+/* The temp the console keeps jumping back to: the highest completed
+ * per-minute mean in the ring, or the running one once it has enough
+ * samples. 0 while there is no history. */
+typedef struct plateau {
+    int ring[FC_JUMP_MINUTES];
+    int filled, idx;
+    int sum, n;
+} plateau;
+
+static void plateau_add(plateau *p, int temp_c) {
+    p->sum += temp_c;
+    if (++p->n >= FC_JUMP_BUCKET_TICKS) {
+        p->ring[p->idx] = (p->sum + p->n / 2) / p->n;
+        p->idx = (p->idx + 1) % FC_JUMP_MINUTES;
+        if (p->filled < FC_JUMP_MINUTES)
+            p->filled++;
+        p->sum = p->n = 0;
+    }
+}
+
+static int plateau_c(const plateau *p) {
+    int best = 0;
+    for (int i = 0; i < p->filled; i++)
+        if (p->ring[i] > best)
+            best = p->ring[i];
+    if (p->n >= FC_JUMP_BUCKET_TICKS / 3 && (p->sum + p->n / 2) / p->n > best)
+        best = (p->sum + p->n / 2) / p->n;
+    return best;
+}
+#endif
+
 int fc_fan_restore_locked(app_state *st) {
     int ours = g_last_c256, prev = g_prev_c256; /* what breeze.lock says */
     int r = 0;
@@ -124,6 +173,13 @@ void *fc_control_loop(void *arg) {
     int duty_n = 0;
     int dip_hold = 0;
     int tick = 0;
+    int gain_x16 = FC_CTL_GAIN_DEF * 16; /* ICC gain, learned, 1/16 %/C */
+    int gain_logged = gain_x16;
+    int stable_n = 0; /* ticks the duty has held within 1 % */
+#if FC_JUMP_GUARD
+    plateau plat = {{0}, 0, 0, 0, 0};
+    int guard_on = 0;
+#endif
     int retry_logged = 0;
 
     /* What the ICC holds before Breeze writes anything: the firmware's
@@ -230,6 +286,9 @@ void *fc_control_loop(void *arg) {
                                 : ema_x16 + (temp_raw * 16 - ema_x16) / 4;
         int temp_ema = (ema_x16 + 8) / 16;
         int temp = temp_raw > temp_ema ? temp_raw : temp_ema;
+#if FC_JUMP_GUARD
+        plateau_add(&plat, temp_raw);
+#endif
 
         /* Post-dip hold. A loading-screen dip (raw well under the EMA) drops
          * the ICC to its floor, and once the temp is back the ICC takes ~8-10
@@ -284,6 +343,33 @@ void *fc_control_loop(void *arg) {
         }
         int trend = (prev_duty >= 0) ? duty_f - prev_duty : 0;
         prev_duty = duty_f;
+        stable_n = abs(trend) <= 1 ? stable_n + 1 : 0;
+
+        /* Learn the gain from channel 0 as read this tick (every other tick),
+         * only while the duty has settled: the response lags, so a moving
+         * duty belongs to an earlier temperature than the one it is paired
+         * with. */
+        if (tick % 2 == 0 && stable_n >= 2 && s.duty_pct >= 0) {
+            fan_channel c0;
+            int floor_pct;
+            app_lock(st);
+            c0 = st->ch[0];
+            floor_pct = st->console_min;
+            app_unlock(st);
+            int g = gain_sample_x16(&c0, s.duty_pct, floor_pct);
+            if (g >= 0) {
+                gain_x16 += (g - gain_x16) / 4;
+                if (gain_x16 < FC_CTL_GAIN_MIN * 16)
+                    gain_x16 = FC_CTL_GAIN_MIN * 16;
+                if (gain_x16 > FC_CTL_GAIN_MAX * 16)
+                    gain_x16 = FC_CTL_GAIN_MAX * 16;
+                if (abs(gain_x16 - gain_logged) >= 16) {
+                    fc_log("ctl: ICC gain %d.%d %%/C", gain_x16 / 16,
+                           (gain_x16 % 16) * 10 / 16);
+                    gain_logged = gain_x16;
+                }
+            }
+        }
 
         /* Targets are in 1/256 C (the ICC takes 8.8 fixed point: byte 4 is
          * the fraction), so steps can be a fraction of a degree. */
@@ -331,22 +417,38 @@ void *fc_control_loop(void *arg) {
                 new_target = C256(temp + 1);
             /* Fast escape: a target left at or below a spiky CPU temp makes
              * the ICC cool hard (observed 23% -> 80% with the curve at 28%).
-             * When the fan is well over the curve, jump straight to just
-             * above the temp, ignoring the cooldown, then let it settle.
-             * Raw duty, not the median, so it reacts on the first sample. */
+             * When the fan is well over the curve, jump straight to where the
+             * curve's duty is expected (below), ignoring the cooldown, then
+             * let it settle. Raw duty, not the median, so it reacts on the
+             * first sample. */
+            /* Where the model says the target should be for the curve's duty:
+             * the ICC adds about `gain` % per C the temp is over the target,
+             * on top of the console's minimum. Without a measured minimum, or
+             * when the curve is at/under it, that is just above the temp (no
+             * action). */
+            app_lock(st);
+            int cmin = st->console_min;
+            app_unlock(st);
+            int ff_target = C256(temp + 1);
+            if (cmin >= 0 && desired > cmin)
+                ff_target = C256(temp) - (desired - cmin) * 256 * 16 / gain_x16;
+            /* Escape only while the target is still below that point: once it
+             * is there, the rest is the model's error, and the steps below
+             * (which learn from it) correct it. Otherwise a small residual
+             * re-fires the escape every tick and the steps never run. */
             int escape = desired - s.duty_pct < -FC_CTL_ESCAPE_PCT &&
-                         new_target <= C256(temp);
+                         new_target <= C256(temp) && new_target < ff_target;
             if (escape) {
-                new_target = C256(temp + 1);
+                new_target = ff_target;
                 cooldown = FC_CTL_COOLDOWN_TICKS;
             }
             if (escape) {
             } else if (cooldown > 0) {
                 cooldown--;
             } else if (adje != 0 && !skip && !hold_down) {
-                /* Proportional step, about half of what the error needs: the
-                 * duty moves ~8% per degree near the operating point. */
-                int step = abs(adje) * 256 / FC_CTL_FINE_DIV;
+                /* Proportional step, about half of what the error needs at the
+                 * learned ICC gain (% of duty per C). */
+                int step = abs(adje) * 128 * 16 / gain_x16;
                 if (step < FC_CTL_FINE_MIN)
                     step = FC_CTL_FINE_MIN;
                 if (step > FC_CTL_FINE_MAX)
@@ -361,6 +463,36 @@ void *fc_control_loop(void *arg) {
             /* No temp-relative clamping: a target above the current temp is
              * already "no action" (quietest). Clamping it down to follow a
              * dipping temp would FORCE cooling during dips - exactly wrong. */
+#if FC_JUMP_GUARD
+            /* Jump guard (see curve.h): while the temp sits well under the
+             * plateau it keeps coming back to, don't let the target go lower
+             * than the one that gives the curve's duty at that plateau. A
+             * jump back then lands on the curve instead of overshooting it
+             * and falling back. */
+            int plat_c = plateau_c(&plat);
+            int guarded = plat_c > 0 && plat_c < FC_SAFETY_TEMP_C &&
+                          temp_raw <= plat_c - FC_JUMP_MIN_C && cmin >= 0;
+            if (guarded) {
+                int want_p;
+                app_lock(st);
+                want_p = fc_evaluate(&st->cfg, plat_c);
+                app_unlock(st);
+                int cap = C256(plat_c + 1);
+                if (want_p > cmin)
+                    cap = C256(plat_c) - (want_p - cmin) * 256 * 16 / gain_x16;
+                if (new_target < cap)
+                    new_target = cap;
+            }
+            if (guarded != guard_on) {
+                guard_on = guarded;
+                fc_log("ctl: jump guard %s (temp %dC, plateau %dC)",
+                       guarded ? "on" : "off", temp_raw, plat_c);
+                /* Leaving it, the ICC is about to spin up on its own and the
+                 * duty lags: stepping on that reading would undo the landing. */
+                if (!guarded)
+                    cooldown = FC_DIP_HOLD_TICKS;
+            }
+#endif
             /* up to the stock target: the quietest Breeze is stock */
             int tmax = fan_stock_c256() > C256(FC_TARGET_MAX_C) ? fan_stock_c256()
                                                                  : C256(FC_TARGET_MAX_C);

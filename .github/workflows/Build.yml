@@ -1,0 +1,120 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch/PR replaces the run still in progress.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # ps5-payload-sdk, pinned so a build does not change when the SDK does.
+  # To bump: take the new tag, download its ps5-payload-sdk.zip, run
+  # `sha256sum` on it, and update both lines.
+  SDK_VERSION: v0.50
+  SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
+
+jobs:
+  # build.sh -> build/breeze.elf (it carries breeze-tile.elf and
+  # breeze-guard.elf inside, so this one file is what gets released).
+  firmware:
+    name: breeze.elf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 cmake ninja-build unzip
+
+      - name: Restore ps5-payload-sdk
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sdk
+          key: ps5-payload-sdk-${{ env.SDK_VERSION }}-${{ env.SDK_SHA256 }}
+
+      - name: Download ps5-payload-sdk
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sdk.zip" \
+            "https://github.com/ps5-payload-dev/sdk/releases/download/${SDK_VERSION}/ps5-payload-sdk.zip"
+          echo "${SDK_SHA256}  $RUNNER_TEMP/sdk.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sdk"
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
+
+      - name: Build
+        run: |
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/sdk/ps5-payload-sdk"
+          # build.sh is not marked executable in the repository.
+          sh build.sh
+
+      - name: Check the result
+        run: |
+          for f in breeze breeze-tile breeze-guard; do
+            test -s "build/$f.elf" || { echo "build/$f.elf is missing"; exit 1; }
+          done
+          magic=$(head -c 4 build/breeze.elf | od -An -tx1 | tr -d ' \n')
+          test "$magic" = 7f454c46 || { echo "breeze.elf is not an ELF"; exit 1; }
+          ls -l build/*.elf
+          sha256sum build/breeze.elf
+
+      - name: Short commit id
+        id: rev
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breeze-elf-${{ steps.rev.outputs.short }}
+          path: build/breeze.elf
+          if-no-files-found: error
+
+  # app/build.sh -> build/app/PPSA92878 and its ZIP. It fetches the
+  # ps5-native-app-boilerplate kit at a pinned commit; kept apart so the kit
+  # being unreachable never turns the firmware build red.
+  app:
+    name: Breeze app
+    needs: firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 make python3 git
+
+      - name: Short commit id
+        id: rev
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # app/build.sh packages build/breeze.elf, so use the one just built.
+      - uses: actions/download-artifact@v4
+        with:
+          name: breeze-elf-${{ steps.rev.outputs.short }}
+          path: build
+
+      - name: Build the app
+        env:
+          BREEZE_APP_WORK: ${{ runner.temp }}/breeze-app
+        run: bash app/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breeze-app-${{ steps.rev.outputs.short }}
+          path: build/app/*.zip
+          if-no-files-found: error

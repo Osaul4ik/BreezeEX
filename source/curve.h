@@ -25,8 +25,8 @@
 #define FC_TARGET_MAX_C 90
 #define FC_CTL_DEADBAND_PCT 2    /* fan over the curve by more -> less fan */
 #define FC_CTL_DEADBAND_UP_PCT 2 /* fan under the curve by more -> more fan */
-/* Fine steps (1/256 C): err% * 256 / DIV, clamped, then a short settle. */
-#define FC_CTL_FINE_DIV 16
+/* Fine steps (1/256 C): half of what the error needs at the ICC gain,
+ * clamped, then a short settle. */
 #define FC_CTL_FINE_MIN 8   /* ~0.03 C */
 #define FC_CTL_FINE_MAX 512 /* 2 C */
 #define FC_CTL_FINE_COOLDOWN_TICKS 3
@@ -44,8 +44,30 @@
  * stepping sooner acts on a duty reading that predates the last step. */
 #define FC_CTL_COOLDOWN_TICKS 5
 /* Fan this far over the curve with the target at/below the temp triggers an
- * immediate jump of the target to just above the temp (see fan_loop). */
-#define FC_CTL_ESCAPE_PCT 12
+ * immediate jump of the target (see fc_control_loop). Twice the deadband: the
+ * deadband is the error the loop already tolerates, so this is the first
+ * error it should stop walking toward. */
+#define FC_CTL_ESCAPE_PCT (2 * FC_CTL_DEADBAND_PCT)
+/* ICC gain: % of fan duty per C the servo's temperature is over its target.
+ * Every step size and jump below is derived from it. It is measured on the
+ * console (see learn_gain in control.c) and starts from the value the steps
+ * were originally tuned for (~8 %/C near the operating point). */
+#define FC_CTL_GAIN_DEF 8
+#define FC_CTL_GAIN_MIN 3
+#define FC_CTL_GAIN_MAX 25
+/* Jump guard. Pausing a game or opening a menu drops the temp ~10 C and
+ * leaving it jumps straight back. Whatever the target was in the pause, a
+ * 12 C jump puts the temp that far over it and the ICC answers within a
+ * second, before the loop can step. So Breeze remembers the temp it keeps
+ * coming back to (the highest per-minute mean of the last FC_JUMP_MINUTES:
+ * means, so a 1-2 s spike never counts) and, while the temp is at least
+ * FC_JUMP_MIN_C under it, keeps the target where the ICC gives exactly the
+ * curve's duty AT that temp. Cost: in the pause the fan sits at the console's
+ * minimum, under the curve, instead of on it. 0 turns the guard off. */
+#define FC_JUMP_GUARD 1
+#define FC_JUMP_MINUTES 30
+#define FC_JUMP_BUCKET_TICKS 60 /* one control tick is ~1 s */
+#define FC_JUMP_MIN_C 4
 /* Raw temp this far under the EMA counts as a dip (loading screens drop the
  * CPU ~10-15 C for a second or two). After it ends, steps that lower the
  * target wait this many ticks for the ICC duty to recover on its own. */
