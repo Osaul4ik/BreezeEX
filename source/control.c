@@ -134,6 +134,48 @@ static int plateau_c(const plateau *p) {
 }
 #endif
 
+#if FC_PLATEAU_HOLD
+/* Plateau hold state (see curve.h). */
+typedef struct plat_hold {
+    int armed;  /* held HI for ARM_TICKS in a row, not left through the bottom since */
+    int hi_n;   /* consecutive ticks at/over HI, capped at ARM_TICKS */
+    int target; /* last target written at/over HI, 1/256 C, -1 = none */
+    int holding;
+    int held_n; /* ticks of the current hold */
+} plat_hold;
+
+static void plat_hold_reset(plat_hold *h) {
+    h->armed = h->hi_n = h->holding = h->held_n = 0;
+    h->target = -1;
+}
+
+/* One call per tick with the raw temp. 1 = freeze the target at h->target. */
+static int plat_hold_update(plat_hold *h, int temp_raw) {
+    if (temp_raw >= FC_PLATEAU_HI_C) {
+        if (h->hi_n < FC_PLATEAU_ARM_TICKS)
+            h->hi_n++;
+        if (h->hi_n >= FC_PLATEAU_ARM_TICKS)
+            h->armed = 1;
+    } else {
+        h->hi_n = 0;
+        if (temp_raw < FC_PLATEAU_LO_C - FC_PLATEAU_LO_HYST_C)
+            h->armed = 0;
+    }
+    int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0;
+    if (hold) {
+        if (++h->held_n == FC_PLATEAU_LOG_TICKS)
+            fc_log("ctl: plateau hold on (temp %dC, target %d.%02dC)", temp_raw,
+                   h->target / 256, (h->target % 256) * 100 / 256);
+    } else {
+        if (h->held_n >= FC_PLATEAU_LOG_TICKS)
+            fc_log("ctl: plateau hold off after %d s (temp %dC)", h->held_n, temp_raw);
+        h->held_n = 0;
+    }
+    h->holding = hold;
+    return hold;
+}
+#endif
+
 int fc_fan_restore_locked(app_state *st) {
     int ours = g_last_c256, prev = g_prev_c256; /* what breeze.lock says */
     int r = 0;
@@ -179,6 +221,10 @@ void *fc_control_loop(void *arg) {
 #if FC_JUMP_GUARD
     plateau plat = {{0}, 0, 0, 0, 0};
     int guard_on = 0;
+#endif
+#if FC_PLATEAU_HOLD
+    plat_hold ph;
+    plat_hold_reset(&ph);
 #endif
     int retry_logged = 0;
 
@@ -256,6 +302,9 @@ void *fc_control_loop(void *arg) {
             cooldown = 0;
             duty_n = 0;
             dip_hold = 0;
+#if FC_PLATEAU_HOLD
+            plat_hold_reset(&ph);
+#endif
             /* Curve off but a target of Breeze's still noted: the restore
              * failed. Retried every tick until it is done. */
             app_lock(st);
@@ -373,9 +422,16 @@ void *fc_control_loop(void *arg) {
 
         /* Targets are in 1/256 C (the ICC takes 8.8 fixed point: byte 4 is
          * the fraction), so steps can be a fraction of a degree. */
+#if FC_PLATEAU_HOLD
+        int plat_frozen = plat_hold_update(&ph, temp_raw);
+#endif
         int new_target;
         if (temp_raw >= FC_SAFETY_TEMP_C) {
             new_target = C256(FC_SAFETY_TARGET_C);
+#if FC_PLATEAU_HOLD
+            /* The safety target is not a setting to come back to. */
+            ph.target = -1;
+#endif
         } else if (s.duty_pct < 0) {
             /* no duty feedback: park at stock instead of guessing */
             new_target = target < 0 ? fan_stock_c256() : target;
@@ -500,6 +556,14 @@ void *fc_control_loop(void *arg) {
                 new_target = tmax;
             if (new_target < C256(FC_TARGET_MIN_C))
                 new_target = C256(FC_TARGET_MIN_C);
+#if FC_PLATEAU_HOLD
+            /* Plateau hold (see curve.h): remember the target while at/over HI,
+             * keep exactly that one while the temp sits in the band below it. */
+            if (temp_raw >= FC_PLATEAU_HI_C)
+                ph.target = new_target;
+            else if (plat_frozen)
+                new_target = ph.target;
+#endif
         }
 
         int changed = new_target != target;

@@ -68,6 +68,22 @@
 #define FC_JUMP_MINUTES 30
 #define FC_JUMP_BUCKET_TICKS 60 /* one control tick is ~1 s */
 #define FC_JUMP_MIN_C 4
+/* Plateau hold. Pausing a game drops the temp from the gaming range into
+ * FC_PLATEAU_LO_C..FC_PLATEAU_HI_C. Once the temp has held FC_PLATEAU_HI_C or
+ * more for FC_PLATEAU_ARM_TICKS in a row (a single noisy reading never arms
+ * it), the target (the ICC setting) written at that point stays frozen for as
+ * long as the temp stays under HI, so unpausing lands on the same fan speed
+ * instead of overshooting. It lets go when the temp is back at/over HI
+ * (resume) or falls under LO - FC_PLATEAU_LO_HYST_C: a pause settles right
+ * around LO, and an exit exactly at LO would flap there. After the bottom exit
+ * it only arms again from above. Reaching the band from below (50 -> 60 -> 70)
+ * never holds. 0 turns it off. */
+#define FC_PLATEAU_HOLD 1
+#define FC_PLATEAU_HI_C 70
+#define FC_PLATEAU_LO_C 60
+#define FC_PLATEAU_LO_HYST_C 3
+#define FC_PLATEAU_ARM_TICKS 3
+#define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
 /* Raw temp this far under the EMA counts as a dip (loading screens drop the
  * CPU ~10-15 C for a second or two). After it ends, steps that lower the
  * target wait this many ticks for the ICC duty to recover on its own. */
