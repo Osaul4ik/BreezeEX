@@ -101,6 +101,7 @@ void *fc_control_loop(void *arg) {
     int rewrite_tick = 0;
     int tick = 0;
     int retry_logged = 0;
+    int logged_target = -1; /* the last target written to the log */
     ctl_state cs;
     ctl_init(&cs);
 
@@ -295,10 +296,15 @@ void *fc_control_loop(void *arg) {
             if (!still_on) {
                 cs.target = -1;
             } else if (rc == 0) {
-                if (changed)
+                /* On the plateau the target follows the servo's temperature
+                 * down every fraction of a degree: only a real move is logged. */
+                int quiet = cs.plat_fast && abs(cs.target - logged_target) < 128;
+                if (changed && !quiet) {
+                    logged_target = cs.target;
                     fc_log("ctl: target %d.%02dC (fan %d%% -> want %d%%, temp %dC)",
                            cs.target / 256, (cs.target % 256) * 100 / 256, cs.duty_f,
                            cs.desired, temp_raw);
+                }
             } else {
                 cs.target = -1;
                 fc_log("ctl: write failed");

@@ -102,6 +102,15 @@
 #define FC_PLATEAU_LO_HYST_C 3
 #define FC_PLATEAU_ARM_TICKS 3
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
+/* While the plateau holds, the target is put where the servo's own filtered
+ * temperature gives the plateau fan (not where the raw temp does: the
+ * servo's temp trails a pause by seconds, and a target set from the raw one
+ * is far under it, the fan spikes to 50-60 %), and it follows that
+ * temperature down as it slides. The target is only rewritten when it moves
+ * this much (1/256 C, ~0.1 C is ~1.5 % of fan at the ICC gain). */
+#define FC_PLATEAU_TRACK_C256 26
+/* Largest correction of the model's target the plateau trim may add (C). */
+#define FC_PLATEAU_TRIM_MAX_C 3
 /* The target remembered for the resume is one that has stayed put for this
  * many ticks, not the last one written: a one-tick escape or a step in
  * progress when the game is paused is not where the fan was settled. The

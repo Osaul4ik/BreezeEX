@@ -152,6 +152,7 @@ void ctl_reset(ctl_state *cs) {
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
+    cs->plat_trim = 0;
 #endif
 }
 
@@ -169,6 +170,7 @@ void ctl_forget_plateau(ctl_state *cs) {
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
+    cs->plat_trim = 0;
 #else
     (void)cs;
 #endif
@@ -346,6 +348,80 @@ static int jump_guard(ctl_state *cs, const ctl_input *in, const tick *t, int new
 }
 #endif
 
+/* Up to the stock target: the quietest Breeze is stock. */
+static int clamp_target(int target) {
+    int tmax = fan_stock_c256() > C256(FC_TARGET_MAX_C) ? fan_stock_c256() : C256(FC_TARGET_MAX_C);
+    if (target > tmax)
+        target = tmax;
+    if (target < C256(FC_TARGET_MIN_C))
+        target = C256(FC_TARGET_MIN_C);
+    return target;
+}
+
+#if FC_PLATEAU_HOLD
+/* The plateau is in charge: the plateau fan has priority over the curve, and
+ * over every rule of steer_closed_loop (escape, skip, park, hold-down, jump
+ * guard), which are all tuned for a temperature that moves slowly.
+ *
+ * A pause is not that: the temp falls ~10 C at once and then keeps sliding a
+ * few more degrees, while the servo works from its own filtered temperature
+ * that trails by seconds. Stepping the target from the raw or the smoothed
+ * temp therefore failed both ways: a target set under the raw temp was far
+ * under the servo's (fan 38 % -> 50-60 %), and the escape that answered it
+ * put the target above the falling temp, where the servo idles on the
+ * console's minimum and the fan sat at 23 % with 30 % wanted.
+ *
+ * So no steps: the target is placed, every tick, where the model gives the
+ * plateau fan from the servo's own temperature (the ICC adds `gain` % per C
+ * its temp is over the target, on top of the console's minimum), which holds
+ * the fan where it was when the pause starts and follows the temperature
+ * down. Only the model's error (the gain) is trimmed, by slow steps on the
+ * settled duty. */
+static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
+    const int cmin = in->cmin;
+    const int duty_f = t->duty_f;
+    /* the servo's temp; the demand temp (it falls slowly too) without it */
+    int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp);
+
+    if (!t->was_holding) {
+        cs->plat_trim = 0;
+        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+        PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
+             in->plat_pct, duty_f, t->temp_raw, ts / 256, cmin);
+    }
+
+    /* trim: the fan settled away from the plateau fan */
+    int err = in->plat_pct - duty_f;
+    if (cs->cooldown > 0) {
+        cs->cooldown--;
+    } else if (cmin >= 0 && in->plat_pct > cmin && cs->stable_n >= 2 &&
+               (err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT)) {
+        int step = abs(err) * 128 * 16 / cs->gain_x16;
+        if (step < FC_CTL_FINE_MIN)
+            step = FC_CTL_FINE_MIN;
+        if (step > FC_CTL_FINE_MAX)
+            step = FC_CTL_FINE_MAX;
+        cs->plat_trim += err > 0 ? -step : step;
+        if (cs->plat_trim > C256(FC_PLATEAU_TRIM_MAX_C))
+            cs->plat_trim = C256(FC_PLATEAU_TRIM_MAX_C);
+        if (cs->plat_trim < -C256(FC_PLATEAU_TRIM_MAX_C))
+            cs->plat_trim = -C256(FC_PLATEAU_TRIM_MAX_C);
+        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+    }
+
+    /* the model: just above the servo's temp is "no action" */
+    int target = ts + C256(1);
+    if (cmin >= 0 && in->plat_pct > cmin)
+        target = ts - (in->plat_pct - cmin) * 256 * 16 / cs->gain_x16 + cs->plat_trim;
+    /* rewritten only when it has moved; on entry always */
+    if (t->was_holding && cs->target >= 0 && abs(target - cs->target) < FC_PLATEAU_TRACK_C256)
+        target = cs->target;
+    target = clamp_target(target);
+    cs->tgt_still = target == cs->target ? cs->tgt_still + 1 : 0;
+    return target;
+}
+#endif
+
 /* The normal case: duty feedback available, below the safety temperature. */
 static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) {
     const int temp = t->temp;
@@ -356,6 +432,11 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
 
     if (cs->target < 0)
         cs->target = fan_stock_c256();
+#if FC_PLATEAU_HOLD
+    /* The plateau has priority over the curve and its rules. */
+    if (t->plat_frozen)
+        return steer_plateau(cs, in, t);
+#endif
     int new_target = cs->target;
     int err = cs->desired - duty_f;
     /* Small corrections are cheap now (a fraction of a degree), so the band is
@@ -426,32 +507,13 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
             cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         }
     }
-#if FC_PLATEAU_HOLD
-    /* Entering the plateau: put the target where the model gives the plateau
-     * fan at the temp as it is now (the smoothed temp still remembers the
-     * game), then let the steps correct it. */
-    if (t->plat_frozen && !t->was_holding) {
-        int ffp = C256(temp_raw + 1);
-        if (cmin >= 0 && in->plat_pct > cmin)
-            ffp = C256(temp_raw) - (in->plat_pct - cmin) * 256 * 16 / cs->gain_x16;
-        new_target = ffp;
-        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
-        PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, console min %d%%)",
-             in->plat_pct, duty_f, temp_raw, cmin);
-    }
-#endif
     /* No temp-relative clamping: a target above the current temp is already
      * "no action" (quietest). Clamping it down to follow a dipping temp would
      * FORCE cooling during dips - exactly wrong. */
 #if FC_JUMP_GUARD
     new_target = jump_guard(cs, in, t, new_target);
 #endif
-    /* up to the stock target: the quietest Breeze is stock */
-    int tmax = fan_stock_c256() > C256(FC_TARGET_MAX_C) ? fan_stock_c256() : C256(FC_TARGET_MAX_C);
-    if (new_target > tmax)
-        new_target = tmax;
-    if (new_target < C256(FC_TARGET_MIN_C))
-        new_target = C256(FC_TARGET_MIN_C);
+    new_target = clamp_target(new_target);
 #if FC_PLATEAU_HOLD
     /* Plateau (see curve.h): remember the target while at/over HI, to put it
      * back when the temp returns there from the band. Only a settled one (the

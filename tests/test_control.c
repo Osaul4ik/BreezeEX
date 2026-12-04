@@ -95,6 +95,31 @@ static void t_pause_resume_spike(void) {
           FC_PLATEAU_DEF_PCT);
 }
 
+/* The real pause: the temp falls to the band in seconds, then keeps sliding
+ * down a few more degrees (75 -> 64 -> 58 C), and the servo's own filtered
+ * temp trails it by seconds (run with -DTAU_TEMP=6 for that). Two things
+ * must hold: no fan spike when the plateau starts, and the fan keeps
+ * sitting on the plateau fan while the temp slides, not on the console
+ * minimum. */
+static trace slide_trace = {{{0, 40}, {20, 75}, {PAUSE_AT, 75}, {PAUSE_AT + 4, 64},
+                             {RESUME_AT, 58}, {RESUME_AT + 0.5, 75}, {300, 75}}, 7};
+
+static void t_pause_slide(void) {
+    sim_scen sc = {.name = "slide", .t_end = 300, .temp = trace_temp, .user = &slide_trace,
+                   .plateau = 1, .gain = 15};
+    sim_result *r = run(&sc);
+    double before = sim_duty_mean(r, PAUSE_AT - 20, PAUSE_AT);
+    int spike = sim_duty_max(r, PAUSE_AT, PAUSE_AT + 40);
+    double held = sim_duty_mean(r, PAUSE_AT + 20, RESUME_AT);
+    printf("    before %.1f%%, spike %d%%, held %.1f%% (plateau fan %d%%)\n", before, spike, held,
+           FC_PLATEAU_DEF_PCT);
+    CHECK(spike <= before + 4, "fan rose to %d%% on the pause (was %.1f%%)", spike, before);
+    CHECK(fabs(held - FC_PLATEAU_DEF_PCT) <= 3.0, "held %.1f%% vs plateau fan %d%%", held,
+          FC_PLATEAU_DEF_PCT);
+    int peak = sim_duty_max(r, RESUME_AT, RESUME_AT + 40);
+    CHECK(peak <= curve_at(75) + 6, "peak %d%% after resume (curve %d%%)", peak, curve_at(75));
+}
+
 /* The resume is caught by the fast poll: the remembered target is back in
  * the fan within 0.15 s of the temperature crossing HI. */
 static void t_fast_poll(void) {
@@ -190,6 +215,7 @@ typedef struct test { const char *name; void (*fn)(void); } test;
 static const test tests[] = {
     {"steady load follows the curve", t_steady},
     {"pause and resume: no fan spike", t_pause_resume_spike},
+    {"pause with a sliding temp: plateau fan held", t_pause_slide},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},
