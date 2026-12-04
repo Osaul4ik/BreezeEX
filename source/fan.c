@@ -36,21 +36,28 @@ _Static_assert(ICC_FAN_BUF_SIZE >= ((ICC_FAN_SET >> 16) & 0x1fff) &&
 static volatile int s_stock_c256 = FAN_STOCK_DEFAULT_C256;
 static int s_stock_saved = -1;
 
+/* One sensor each, -1 when missing or out of range. */
+static int read_cpu_c(void) {
+    int t = 0;
+    if (sceKernelGetCpuTemperature && sceKernelGetCpuTemperature(&t) == 0 && t > 0 &&
+        t < 150)
+        return t;
+    return -1;
+}
+
+static int read_soc_c(void) {
+    int t = 0;
+    if (sceKernelGetSocSensorTemperature && sceKernelGetSocSensorTemperature(0, &t) == 0 &&
+        t > 0 && t < 150)
+        return t;
+    return -1;
+}
+
 void fan_read(fan_sample *out) {
-    out->cpu_c = -1;
-    out->soc_c = -1;
+    out->cpu_c = read_cpu_c();
+    out->soc_c = read_soc_c();
     out->duty_pct = -1;
 
-    if (sceKernelGetCpuTemperature) {
-        int t = 0;
-        if (sceKernelGetCpuTemperature(&t) == 0 && t > 0 && t < 150)
-            out->cpu_c = t;
-    }
-    if (sceKernelGetSocSensorTemperature) {
-        int t = 0;
-        if (sceKernelGetSocSensorTemperature(0, &t) == 0 && t > 0 && t < 150)
-            out->soc_c = t;
-    }
     if (sceKernelGetCurrentFanDuty) {
         uint16_t duty = 0;
         uint64_t chassis = 0;
@@ -60,14 +67,8 @@ void fan_read(fan_sample *out) {
 }
 
 int fan_read_temp_c(void) {
-    int t = 0;
-    if (sceKernelGetCpuTemperature && sceKernelGetCpuTemperature(&t) == 0 && t > 0 && t < 150)
-        return t;
-    t = 0;
-    if (sceKernelGetSocSensorTemperature && sceKernelGetSocSensorTemperature(0, &t) == 0 &&
-        t > 0 && t < 150)
-        return t;
-    return -1;
+    int t = read_cpu_c();
+    return t >= 0 ? t : read_soc_c();
 }
 
 /* Plain syscalls only: also used from the crash handler and the guard. */

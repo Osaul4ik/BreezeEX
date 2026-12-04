@@ -148,12 +148,13 @@ static void handle_state(int fd) {
          "{\"ver\":\"%s\",\"enabled\":%d,\"web_enabled\":%d,\"web_port\":%d,"
          "\"cpu\":%d,\"soc\":%d,\"duty\":%d,\"desired\":%d,\"target\":%s,"
          "\"stock\":%s,\"floor\":%d,\"min\":%d,\"preset\":\"%s\","
-         "\"plat\":%d,\"plat_pct\":%d,\"plat_log\":%d,\"plat_hold\":%d,\"ch\":[",
+         "\"plat\":%d,\"plat_pct\":%d,\"plat_log\":%d,\"plat_hold\":%d,\"log\":%d,"
+         "\"ch\":[",
          FC_PLUGIN_VERSION, cfg.enabled ? 1 : 0, cfg.web_enabled ? 1 : 0,
          cfg.web_port, s.cpu_c, s.soc_c, s.duty_pct, desired,
          c256_str(setp, a, sizeof a), c256_str(fan_stock_c256(), b, sizeof b),
          floor_state, cmin, cfg.preset, cfg.plateau ? 1 : 0, cfg.plateau_pct,
-         cfg.plateau_log ? 1 : 0, plat_hold ? 1 : 0);
+         cfg.plateau_log ? 1 : 0, plat_hold ? 1 : 0, cfg.log ? 1 : 0);
     /* per servo channel: [target C, temperature C, duty %] */
     for (int i = 0; i < FAN_CHANNELS; i++) {
         char t[16], u[16];
@@ -271,6 +272,8 @@ static int apply_form(const char *body) {
             cfg.plateau_pct = atoi(val);
         } else if (!strcmp(key, "plateau_log")) {
             cfg.plateau_log = atoi(val) ? 1 : 0;
+        } else if (!strcmp(key, "log")) {
+            cfg.log = atoi(val) ? 1 : 0;
         } else if (!strcmp(key, "preset")) {
             fc_preset_name_clean(target, val, sizeof target);
             has_target = 1;
@@ -305,6 +308,8 @@ static int apply_form(const char *body) {
     if (!cfg.enabled && was_enabled)
         fc_fan_restore_locked(g_state);
     app_unlock(g_state);
+    /* After the unlock: turning it off writes its last line first. */
+    fc_log_set_enabled(cfg.log);
 
     int rc = presets_changed ? fc_presets_save(&ps) : 0;
     return fc_config_save(&cfg) != 0 ? -1 : rc;

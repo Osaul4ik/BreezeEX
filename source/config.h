@@ -4,7 +4,10 @@
 
 #include "curve.h"
 
+/* The host tests (tests/) point this at a scratch directory. */
+#ifndef FC_DATA_DIR
 #define FC_DATA_DIR "/data/breeze"
+#endif
 #define FC_CONFIG_PATH FC_DATA_DIR "/breeze.conf"
 #define FC_LOG_PATH FC_DATA_DIR "/breeze.log"
 #define FC_HIST_PATH FC_DATA_DIR "/history.bin"

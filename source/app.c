@@ -12,6 +12,8 @@ static int s_log_yday = -1; /* day of the last line, for the date marker */
 static int s_log_owner;     /* holds breeze.lock: the only copy that rotates */
 static int s_log_lost;      /* reopening after a rotation failed: retried */
 static int s_log_retry;
+static int s_log_on = 1;  /* the config's log setting; off: fc_log writes nothing */
+static int s_log_set;     /* fc_log_set_enabled was called once (the start) */
 
 /* The log is capped: past FC_LOG_MAX bytes it moves to breeze.log.1
  * (replacing the previous one) and a fresh file starts, so at most about
@@ -79,6 +81,27 @@ void fc_log_own(void) {
     pthread_mutex_unlock(&s_log_lock);
 }
 
+void fc_log_set_enabled(int on) {
+    on = on ? 1 : 0;
+    pthread_mutex_lock(&s_log_lock);
+    int first = !s_log_set;
+    int same = on == s_log_on;
+    s_log_set = 1;
+    if (first || same) {
+        s_log_on = on; /* the start: no line either way */
+        pthread_mutex_unlock(&s_log_lock);
+        return;
+    }
+    pthread_mutex_unlock(&s_log_lock);
+    if (!on)
+        fc_log("log: switched off");
+    pthread_mutex_lock(&s_log_lock);
+    s_log_on = on;
+    pthread_mutex_unlock(&s_log_lock);
+    if (on)
+        fc_log("log: switched on");
+}
+
 void fc_log_close(void) {
     /* under the lock: the detached launcher thread may still be logging */
     pthread_mutex_lock(&s_log_lock);
@@ -103,6 +126,10 @@ void fc_log(const char *fmt, ...) {
     localtime_r(&now, &tmv);
 
     pthread_mutex_lock(&s_log_lock);
+    if (!s_log_on) {
+        pthread_mutex_unlock(&s_log_lock);
+        return;
+    }
     printf("[%02d:%02d:%02d] %s\n", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, msg);
     fflush(stdout);
     if (s_log_lost && ++s_log_retry >= FC_LOG_RETRY_LINES) {

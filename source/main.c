@@ -399,6 +399,7 @@ int main(void) {
     g_state.cfg = cfg;
     g_state.presets = ps;
     app_unlock(&g_state);
+    fc_log_set_enabled(cfg.log); /* first call: silent */
     fc_log("%s %s starting (enabled=%d web=%d port=%d)", FC_PLUGIN_NAME,
            FC_PLUGIN_VERSION, cfg.enabled, cfg.web_enabled, cfg.web_port);
     restore_left(left);

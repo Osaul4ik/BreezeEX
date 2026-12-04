@@ -13,6 +13,7 @@ void fc_defaults(curve_config *c) {
     c->plateau = FC_PLATEAU_DEF_ON;
     c->plateau_pct = FC_PLATEAU_DEF_PCT;
     c->plateau_log = FC_PLATEAU_DEF_LOG;
+    c->log = FC_LOG_DEF_ON;
     /* Also the "Breeze" starting preset: the curve play-tested on hardware,
      * so switching on is all a first start needs. It sits on the console's
      * in-game minimum (23%) up to 60 C and climbs to 40% by 80 C. */
@@ -70,6 +71,7 @@ void fc_sanitize(curve_config *c) {
         c->web_port = FC_DEFAULT_WEB_PORT;
     c->plateau = c->plateau ? 1 : 0;
     c->plateau_log = c->plateau_log ? 1 : 0;
+    c->log = c->log ? 1 : 0;
     if (c->plateau_pct < FC_FAN_MIN_PCT)
         c->plateau_pct = FC_FAN_MIN_PCT;
     if (c->plateau_pct > 100)

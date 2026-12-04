@@ -57,6 +57,7 @@ add_executable(breeze
     source/guardctl.c
     ${BREEZE_GUARD_C}
     source/control.c
+    source/ctl_core.c
     source/app.c
     source/fan.c
     source/curve.c

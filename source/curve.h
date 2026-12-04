@@ -91,12 +91,32 @@
 #define FC_PLATEAU_DEF_ON 1
 #define FC_PLATEAU_DEF_PCT 28
 #define FC_PLATEAU_DEF_LOG 1
-#define FC_PLATEAU_FAST_HZ 4 /* temperature reads per second while holding */
+/* The panel's Logging switch (config key log=): off writes nothing to
+ * breeze.log or the console output. */
+#define FC_LOG_DEF_ON 1
+#ifndef FC_PLATEAU_FAST_HZ
+#define FC_PLATEAU_FAST_HZ 10 /* temperature reads per second while holding */
+#endif
 #define FC_PLATEAU_HI_C 70
 #define FC_PLATEAU_LO_C 60
 #define FC_PLATEAU_LO_HYST_C 3
 #define FC_PLATEAU_ARM_TICKS 3
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
+/* The target remembered for the resume is one that has stayed put for this
+ * many ticks, not the last one written: a one-tick escape or a step in
+ * progress when the game is paused is not where the fan was settled. The
+ * first target at/over HI after a start or a console reset is taken at once,
+ * so the hold always has something to put back. 0 = the last target, as
+ * before. */
+#ifndef FC_PLATEAU_STABLE_TICKS
+#define FC_PLATEAU_STABLE_TICKS 5
+#endif
+/* The console resetting the fan target (a game starting or closing, seen as
+ * a real firmware reset, not another tool) ends the plateau: the remembered
+ * target belonged to the session before it. 0 = keep it, as before. */
+#ifndef FC_PLATEAU_RESET_CLEARS
+#define FC_PLATEAU_RESET_CLEARS 1
+#endif
 /* Raw temp this far under the EMA counts as a dip (loading screens drop the
  * CPU ~10-15 C for a second or two). After it ends, steps that lower the
  * target wait this many ticks for the ICC duty to recover on its own. */
@@ -122,6 +142,7 @@ typedef struct curve_config {
     int plateau;     /* plateau fan on */
     int plateau_pct; /* fan duty held on the plateau, FC_FAN_MIN_PCT..100 */
     int plateau_log; /* log the plateau */
+    int log;         /* write breeze.log at all (the panel's Logging switch) */
     int points_count;
     curve_point points[FC_CURVE_MAX_POINTS]; /* ascending by temp after sanitize */
     char token[FC_TOKEN_LEN + 1]; /* required on web panel POSTs */

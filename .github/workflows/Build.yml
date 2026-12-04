@@ -23,6 +23,17 @@ env:
   SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
 
 jobs:
+  # The controller's logic and the panel's settings on a plain Linux host
+  # (tests/): no SDK, a model of the ICC servo in virtual time.
+  host-tests:
+    name: host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Controller and settings tests
+        run: sh tests/run_tests.sh
+
   # build.sh -> build/breeze.elf (it carries breeze-tile.elf and
   # breeze-guard.elf inside, so this one file is what gets released).
   firmware:

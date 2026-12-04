@@ -1,0 +1,493 @@
+#include "ctl_core.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "app.h" /* fc_log */
+
+/* Plateau lines go to the log only when the panel's plateau log is on. */
+#define PLOG(on, ...) \
+    do { \
+        if (on) \
+            fc_log(__VA_ARGS__); \
+    } while (0)
+
+/* What one tick works with, beyond the state. */
+typedef struct tick {
+    int temp_raw;
+    int temp_ema;
+    int temp; /* the demand temp: the larger of raw and smoothed */
+    int duty_f;
+    int trend;
+    int plat_frozen; /* the plateau fan is in charge this tick */
+    int was_holding; /* it was last tick */
+} tick;
+
+/* ---- jump guard history ---- */
+
+#if FC_JUMP_GUARD
+static void jump_hist_add(jump_hist *p, int temp_c) {
+    p->sum += temp_c;
+    if (++p->n >= FC_JUMP_BUCKET_TICKS) {
+        p->ring[p->idx] = (p->sum + p->n / 2) / p->n;
+        p->idx = (p->idx + 1) % FC_JUMP_MINUTES;
+        if (p->filled < FC_JUMP_MINUTES)
+            p->filled++;
+        p->sum = p->n = 0;
+    }
+}
+
+/* 0 while there is no history. */
+static int jump_hist_c(const jump_hist *p) {
+    int best = 0;
+    for (int i = 0; i < p->filled; i++)
+        if (p->ring[i] > best)
+            best = p->ring[i];
+    if (p->n >= FC_JUMP_BUCKET_TICKS / 3 && (p->sum + p->n / 2) / p->n > best)
+        best = (p->sum + p->n / 2) / p->n;
+    return best;
+}
+#endif
+
+/* ---- plateau hold ---- */
+
+#if FC_PLATEAU_HOLD
+static void plateau_hold_reset(plateau_hold *h) {
+    h->armed = h->hi_n = h->holding = h->held_n = 0;
+    h->target = -1;
+}
+
+/* One call per tick with the raw temp. 1 = the plateau fan is in charge;
+ * h->target is the target to put back when it ends at/over HI. */
+static int plateau_hold_update(plateau_hold *h, int temp_raw, int log_on) {
+    if (temp_raw >= FC_PLATEAU_HI_C) {
+        if (h->hi_n < FC_PLATEAU_ARM_TICKS)
+            h->hi_n++;
+        if (h->hi_n >= FC_PLATEAU_ARM_TICKS)
+            h->armed = 1;
+    } else {
+        h->hi_n = 0;
+        if (temp_raw < FC_PLATEAU_LO_C - FC_PLATEAU_LO_HYST_C)
+            h->armed = 0;
+    }
+    int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0;
+    if (hold) {
+        if (++h->held_n == FC_PLATEAU_LOG_TICKS)
+            PLOG(log_on, "ctl: plateau on (temp %dC, resume target %d.%02dC)", temp_raw,
+                 h->target / 256, (h->target % 256) * 100 / 256);
+    } else {
+        if (h->held_n >= FC_PLATEAU_LOG_TICKS)
+            PLOG(log_on, "ctl: plateau off after %d s (temp %dC)", h->held_n, temp_raw);
+        h->held_n = 0;
+    }
+    h->holding = hold;
+    return hold;
+}
+#endif
+
+/* ---- small filters ---- */
+
+/* Median of the last n duty samples. Single-second duty transients (observed:
+ * 33 % -> 70 % -> 25 % at a steady temperature) must not drive target steps. */
+static int median_duty(const int *v, int n) {
+    int a[7];
+    for (int i = 0; i < n; i++)
+        a[i] = v[i];
+    for (int i = 1; i < n; i++) {
+        int k = a[i], j = i - 1;
+        while (j >= 0 && a[j] > k) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = k;
+    }
+    return a[n / 2];
+}
+
+/* ICC gain from one settled sample of channel 0: the servo adds duty above
+ * the console's minimum in proportion to how far its filtered temperature is
+ * over its target. Returns % per C in 1/16 units, -1 when the sample says
+ * nothing (servo idle at its floor, saturated, or hardly over target). A
+ * high gain needs under 1 C of excess for the duty it gives, so the excess
+ * floor is low and `extra` (>= 4 %, above the 1 % duty resolution) is what
+ * guards against noise. */
+static int gain_sample_x16(const fan_channel *c, int duty_pct, int floor_pct) {
+    if (c->target_c256 < 0 || c->temp_c256 < 0 || floor_pct < 0)
+        return -1;
+    int over = c->temp_c256 - c->target_c256; /* 1/256 C */
+    int extra = duty_pct - floor_pct;         /* % */
+    if (over < C256(1) / 4 || over > C256(15) || extra < 4 || duty_pct > 95)
+        return -1;
+    return (int)((int64_t)extra * 16 * 256 / over);
+}
+
+/* ---- state ---- */
+
+void ctl_init(ctl_state *cs) {
+    memset(cs, 0, sizeof *cs);
+    cs->desired = -1;
+    cs->pending = -1;
+    cs->target = -1;
+    cs->ema_x16 = -1;
+    cs->prev_duty = -1;
+    cs->duty_f = -1;
+    cs->gain_x16 = FC_CTL_GAIN_DEF * 16;
+    cs->gain_logged = cs->gain_x16;
+#if FC_PLATEAU_HOLD
+    plateau_hold_reset(&cs->ph);
+#endif
+}
+
+void ctl_reset(ctl_state *cs) {
+    cs->desired = -1;
+    cs->pending = -1;
+    cs->pending_n = 0;
+    cs->target = -1;
+    cs->ema_x16 = -1;
+    cs->prev_duty = -1;
+    cs->cooldown = 0;
+    cs->duty_n = 0;
+    cs->dip_hold = 0;
+#if FC_PLATEAU_HOLD
+    plateau_hold_reset(&cs->ph);
+    cs->plat_fast = 0;
+    cs->tgt_still = 0;
+#endif
+}
+
+void ctl_forget_plateau(ctl_state *cs) {
+#if FC_PLATEAU_HOLD
+    if (cs->ph.held_n >= FC_PLATEAU_LOG_TICKS)
+        PLOG(cs->plat_log, "ctl: plateau dropped after %d s, the console reset the fan target",
+             cs->ph.held_n);
+    if (cs->ph.holding) {
+        /* the plateau fan was the demand: start over from the curve */
+        cs->desired = -1;
+        cs->pending = -1;
+        cs->pending_n = 0;
+    }
+    plateau_hold_reset(&cs->ph);
+    cs->plat_fast = 0;
+    cs->tgt_still = 0;
+#else
+    (void)cs;
+#endif
+}
+
+/* ---- the tick, step by step ---- */
+
+/* ~4 s time constant. Only used to ignore dips: the demand takes the larger
+ * of raw and smoothed temperature, so a rise is seen at once (a lagging
+ * demand left the fan at 100% while the curve said 25%) while a falling
+ * temperature still decays slowly. Kept in 1/16 C and rounded: the old
+ * whole-degree average truncated, so after a climb it stalled up to 3 C under
+ * a steady temp, and the rise gate (raw >= ema + 3) read "still rising" for as
+ * long as that lasted, leaving the fan at the console's minimum. */
+static void track_temp(ctl_state *cs, tick *t) {
+    cs->ema_x16 = (cs->ema_x16 < 0) ? t->temp_raw * 16
+                                    : cs->ema_x16 + (t->temp_raw * 16 - cs->ema_x16) / 4;
+    t->temp_ema = (cs->ema_x16 + 8) / 16;
+    t->temp = t->temp_raw > t->temp_ema ? t->temp_raw : t->temp_ema;
+#if FC_JUMP_GUARD
+    jump_hist_add(&cs->jh, t->temp_raw);
+#endif
+
+    /* Post-dip hold. A loading-screen dip (raw well under the EMA) drops the
+     * ICC to its floor, and once the temp is back the ICC takes ~8-10 s to
+     * bring the duty back up at an unchanged target. Stepping the target down
+     * during that recovery stacked on top of it: observed 23% -> 50% with the
+     * curve at 34%. The hold re-arms every dip tick, so it counts from the end
+     * of the dip. */
+    if (t->temp_raw <= t->temp_ema - FC_DIP_C) {
+        if (cs->dip_hold == 0)
+            fc_log("ctl: dip %dC (ema %dC), holding", t->temp_raw, t->temp_ema);
+        cs->dip_hold = FC_DIP_HOLD_TICKS;
+    } else if (cs->dip_hold > 0)
+        cs->dip_hold--;
+}
+
+/* Plateau (see curve.h). Switched off in the panel: forget it. */
+static void plateau_stage(ctl_state *cs, const ctl_input *in, tick *t) {
+#if FC_PLATEAU_HOLD
+    t->was_holding = cs->ph.holding;
+    t->plat_frozen = 0;
+    if (in->plat_on) {
+        t->plat_frozen = plateau_hold_update(&cs->ph, t->temp_raw, cs->plat_log);
+    } else {
+        if (cs->ph.held_n >= FC_PLATEAU_LOG_TICKS)
+            PLOG(cs->plat_log, "ctl: plateau switched off after %d s", cs->ph.held_n);
+        plateau_hold_reset(&cs->ph);
+    }
+    /* The game resumed and the fast poll did not catch it: the remembered
+     * target goes back now. */
+    if (t->was_holding && t->temp_raw >= FC_PLATEAU_HI_C && cs->ph.target >= 0 &&
+        cs->target >= 0 && cs->target != cs->ph.target) {
+        cs->target = cs->ph.target;
+        PLOG(cs->plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", t->temp_raw,
+             cs->target / 256, (cs->target % 256) * 100 / 256);
+    }
+    cs->plat_fast = t->plat_frozen;
+#else
+    (void)cs;
+    (void)in;
+    t->plat_frozen = t->was_holding = 0;
+#endif
+}
+
+/* Desired duty: move up immediately, back off only when persistent. Any run
+ * of 3 lower readings counts, not 3 identical ones: an interpolated curve on a
+ * noisy sensor wobbles a few percent per tick, and requiring exact repeats
+ * pinned desired at its peak. The backoff lands on the highest reading of the
+ * run (conservative). */
+static void pick_desired(ctl_state *cs, const ctl_input *in, const tick *t) {
+    int want = fc_evaluate(in->cfg, t->temp);
+#if FC_PLATEAU_HOLD
+    /* When the plateau ends, the demand starts over from the curve. */
+    if (!t->plat_frozen && t->was_holding)
+        cs->desired = -1;
+#endif
+    if (cs->desired < 0) {
+        cs->desired = want;
+    } else if (want > cs->desired) {
+        cs->desired = want;
+        cs->pending = -1;
+        cs->pending_n = 0;
+    } else if (want < cs->desired) {
+        if (want > cs->pending)
+            cs->pending = want;
+        cs->pending_n++;
+        if (cs->pending_n >= 3) {
+            cs->desired = cs->pending;
+            cs->pending = -1;
+            cs->pending_n = 0;
+        }
+    } else {
+        cs->pending = -1;
+        cs->pending_n = 0;
+    }
+#if FC_PLATEAU_HOLD
+    /* On the plateau the duty to reach is the plateau fan, at once, not the
+     * curve. */
+    if (t->plat_frozen) {
+        cs->desired = in->plat_pct;
+        cs->pending = -1;
+        cs->pending_n = 0;
+    }
+#endif
+}
+
+/* Control runs on the median of the last 7 duty samples, not the raw reading
+ * (see median_duty). 7 covers excursions up to 3 s. */
+static void filter_duty(ctl_state *cs, const ctl_input *in, tick *t) {
+    t->duty_f = in->duty_pct;
+    if (in->duty_pct >= 0) {
+        cs->duty_hist[cs->duty_n % 7] = in->duty_pct;
+        cs->duty_n++;
+        t->duty_f = median_duty(cs->duty_hist, cs->duty_n < 7 ? cs->duty_n : 7);
+    }
+    t->trend = (cs->prev_duty >= 0) ? t->duty_f - cs->prev_duty : 0;
+    cs->prev_duty = t->duty_f;
+    cs->stable_n = abs(t->trend) <= 1 ? cs->stable_n + 1 : 0;
+    cs->duty_f = t->duty_f;
+}
+
+/* Learn the gain from channel 0 as read this tick (every other tick), only
+ * while the duty has settled: the response lags, so a moving duty belongs to
+ * an earlier temperature than the one it is paired with. */
+static void learn_gain(ctl_state *cs, const ctl_input *in) {
+    if (in->tick % 2 != 0 || cs->stable_n < 2 || in->duty_pct < 0)
+        return;
+    int g = gain_sample_x16(&in->c0, in->duty_pct, in->cmin);
+    if (g < 0)
+        return;
+    cs->gain_x16 += (g - cs->gain_x16) / 4;
+    if (cs->gain_x16 < FC_CTL_GAIN_MIN * 16)
+        cs->gain_x16 = FC_CTL_GAIN_MIN * 16;
+    if (cs->gain_x16 > FC_CTL_GAIN_MAX * 16)
+        cs->gain_x16 = FC_CTL_GAIN_MAX * 16;
+    if (abs(cs->gain_x16 - cs->gain_logged) >= 16) {
+        fc_log("ctl: ICC gain %d.%d %%/C", cs->gain_x16 / 16, (cs->gain_x16 % 16) * 10 / 16);
+        cs->gain_logged = cs->gain_x16;
+    }
+}
+
+#if FC_JUMP_GUARD
+/* Jump guard (see curve.h): while the temp sits well under the plateau it
+ * keeps coming back to, don't let the target go lower than the one that gives
+ * the curve's duty at that plateau. A jump back then lands on the curve
+ * instead of overshooting it and falling back. */
+static int jump_guard(ctl_state *cs, const ctl_input *in, const tick *t, int new_target) {
+    int jump_c = jump_hist_c(&cs->jh);
+    int guarded = jump_c > 0 && jump_c < FC_SAFETY_TEMP_C &&
+                  t->temp_raw <= jump_c - FC_JUMP_MIN_C && in->cmin >= 0;
+#if FC_PLATEAU_HOLD
+    /* The plateau fan has its own landing (the remembered target). */
+    if (t->plat_frozen)
+        guarded = 0;
+#endif
+    if (guarded) {
+        int want_p = fc_evaluate(in->cfg, jump_c);
+        int cap = C256(jump_c + 1);
+        if (want_p > in->cmin)
+            cap = C256(jump_c) - (want_p - in->cmin) * 256 * 16 / cs->gain_x16;
+        if (new_target < cap)
+            new_target = cap;
+    }
+    if (guarded != cs->guard_on) {
+        cs->guard_on = guarded;
+        fc_log("ctl: jump guard %s (temp %dC, jump temp %dC)", guarded ? "on" : "off",
+               t->temp_raw, jump_c);
+        /* Leaving it, the ICC is about to spin up on its own and the duty
+         * lags: stepping on that reading would undo the landing. */
+        if (!guarded)
+            cs->cooldown = FC_DIP_HOLD_TICKS;
+    }
+    return new_target;
+}
+#endif
+
+/* The normal case: duty feedback available, below the safety temperature. */
+static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) {
+    const int temp = t->temp;
+    const int temp_raw = t->temp_raw;
+    const int temp_ema = t->temp_ema;
+    const int duty_f = t->duty_f;
+    const int cmin = in->cmin;
+
+    if (cs->target < 0)
+        cs->target = fan_stock_c256();
+    int new_target = cs->target;
+    int err = cs->desired - duty_f;
+    /* Small corrections are cheap now (a fraction of a degree), so the band is
+     * narrow on both sides. With whole degrees one step near the console's
+     * floor jumped the duty ~20% and the band had to be +4/-8% to stop a
+     * 15-35% breathing cycle. */
+    int adje = err > FC_CTL_DEADBAND_UP_PCT ? err : (err < -FC_CTL_DEADBAND_PCT ? err : 0);
+
+    /* Rise gate: while the temp is climbing fast and the target is already
+     * below it, the ICC is about to spin up on its own and the duty just
+     * hasn't caught up yet. */
+    int rising = temp_raw >= temp_ema + FC_RISE_C;
+    /* Downward moves (more fan) wait out the post-dip hold and the rise gate;
+     * upward steps and the escape stay live so a surge is still cut. */
+    int hold_down = adje > 0 && (cs->dip_hold > 0 || (rising && new_target < C256(temp_raw)));
+    /* Park: any shortfall pulls a wound-up target back to just above the temp,
+     * unless the temp is dipping or climbing fast. */
+    int short_by = err >= FC_CTL_PARK_PCT ||
+                   (err >= 1 && new_target > C256(temp + FC_CTL_WOUND_C));
+    int park = adje == 0 && short_by && cs->dip_hold == 0 && !rising;
+    /* Dead-zone skip: a target above the current temp is "no action", so
+     * walking it down toward the temp changes nothing. When more fan is
+     * needed, jump straight to just above the temp (still no-op, so no kick
+     * and no cooldown) and let the next real step start acting. Never during
+     * a dip (raw below the EMA): skipping there would drag the target down
+     * after the falling temp, and when the temp snaps back the target sits far
+     * below it. */
+    int skip = ((adje > 0 && !hold_down) || park) && temp_raw >= temp_ema &&
+               new_target > C256(temp + 1);
+    if (skip)
+        new_target = C256(temp + 1);
+
+    /* Where the model says the target should be for the curve's duty: the ICC
+     * adds about `gain` % per C the temp is over the target, on top of the
+     * console's minimum. Without a measured minimum, or when the curve is
+     * at/under it, that is just above the temp (no action). */
+    int ff_target = C256(temp + 1);
+    if (cmin >= 0 && cs->desired > cmin)
+        ff_target = C256(temp) - (cs->desired - cmin) * 256 * 16 / cs->gain_x16;
+
+    /* Fast escape: a target left at or below a spiky CPU temp makes the ICC
+     * cool hard (observed 23% -> 80% with the curve at 28%). When the fan is
+     * well over the curve, jump straight to where the curve's duty is
+     * expected, ignoring the cooldown, then let it settle. Raw duty, not the
+     * median, so it reacts on the first sample. Only while the target is still
+     * below that point: once it is there, the rest is the model's error, and
+     * the steps below (which learn from it) correct it. Otherwise a small
+     * residual re-fires the escape every tick and the steps never run. */
+    int escape = cs->desired - in->duty_pct < -FC_CTL_ESCAPE_PCT &&
+                 new_target <= C256(temp) && new_target < ff_target;
+    if (escape) {
+        new_target = ff_target;
+        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+    } else if (cs->cooldown > 0) {
+        cs->cooldown--;
+    } else if (adje != 0 && !skip && !hold_down) {
+        /* Proportional step, about half of what the error needs at the learned
+         * ICC gain (% of duty per C). */
+        int step = abs(adje) * 128 * 16 / cs->gain_x16;
+        if (step < FC_CTL_FINE_MIN)
+            step = FC_CTL_FINE_MIN;
+        if (step > FC_CTL_FINE_MAX)
+            step = FC_CTL_FINE_MAX;
+        /* hold while the plant is already moving toward the target */
+        int moving_our_way = adje > 0 ? t->trend >= 2 : t->trend <= -2;
+        if (!moving_our_way || abs(adje) > 12) {
+            new_target += adje > 0 ? -step : step;
+            cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
+        }
+    }
+#if FC_PLATEAU_HOLD
+    /* Entering the plateau: put the target where the model gives the plateau
+     * fan at the temp as it is now (the smoothed temp still remembers the
+     * game), then let the steps correct it. */
+    if (t->plat_frozen && !t->was_holding) {
+        int ffp = C256(temp_raw + 1);
+        if (cmin >= 0 && in->plat_pct > cmin)
+            ffp = C256(temp_raw) - (in->plat_pct - cmin) * 256 * 16 / cs->gain_x16;
+        new_target = ffp;
+        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+        PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, console min %d%%)",
+             in->plat_pct, duty_f, temp_raw, cmin);
+    }
+#endif
+    /* No temp-relative clamping: a target above the current temp is already
+     * "no action" (quietest). Clamping it down to follow a dipping temp would
+     * FORCE cooling during dips - exactly wrong. */
+#if FC_JUMP_GUARD
+    new_target = jump_guard(cs, in, t, new_target);
+#endif
+    /* up to the stock target: the quietest Breeze is stock */
+    int tmax = fan_stock_c256() > C256(FC_TARGET_MAX_C) ? fan_stock_c256() : C256(FC_TARGET_MAX_C);
+    if (new_target > tmax)
+        new_target = tmax;
+    if (new_target < C256(FC_TARGET_MIN_C))
+        new_target = C256(FC_TARGET_MIN_C);
+#if FC_PLATEAU_HOLD
+    /* Plateau (see curve.h): remember the target while at/over HI, to put it
+     * back when the temp returns there from the band. Only a settled one (the
+     * same for FC_PLATEAU_STABLE_TICKS ticks), so a one-tick escape or a step
+     * under way when the game is paused is not what comes back; the first
+     * after a start or a console reset is taken as it is. */
+    cs->tgt_still = new_target == cs->target ? cs->tgt_still + 1 : 0;
+    if (in->plat_on && temp_raw >= FC_PLATEAU_HI_C &&
+        (cs->ph.target < 0 || cs->tgt_still >= FC_PLATEAU_STABLE_TICKS))
+        cs->ph.target = new_target;
+#endif
+    return new_target;
+}
+
+int ctl_tick(ctl_state *cs, const ctl_input *in) {
+    tick t;
+    memset(&t, 0, sizeof t);
+    t.temp_raw = in->temp_raw;
+
+    track_temp(cs, &t);
+    plateau_stage(cs, in, &t);
+    pick_desired(cs, in, &t);
+    filter_duty(cs, in, &t);
+    learn_gain(cs, in);
+
+    if (t.temp_raw >= FC_SAFETY_TEMP_C) {
+#if FC_PLATEAU_HOLD
+        /* The safety target is not a setting to come back to. */
+        cs->ph.target = -1;
+        cs->tgt_still = 0;
+#endif
+        return C256(FC_SAFETY_TARGET_C);
+    }
+    if (in->duty_pct < 0) {
+        /* no duty feedback: park at stock instead of guessing */
+        return cs->target < 0 ? fan_stock_c256() : cs->target;
+    }
+    return steer_closed_loop(cs, in, &t);
+}
