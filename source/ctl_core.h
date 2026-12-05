@@ -51,12 +51,10 @@
  *                 coming back to, never go lower than the target that gives
  *                 the curve's duty at that temp.
  *     clamp       FC_TARGET_MIN_C .. max(FC_TARGET_MAX_C, stock).
- *     resume      for a while after the plateau ends at/over its upper bound
- *                 (the game resumed), the remembered target is kept as it
- *                 is: the servo's own temp needs seconds to climb back, the
- *                 fan sits on the console minimum meanwhile, and stepping on
- *                 that reading overshoots once it has (see
- *                 FC_PLATEAU_RESUME_TICKS).
+ *     resume      after the plateau ends at/over its upper bound (the game
+ *                 resumed), the remembered target goes back at once and
+ *                 the fan is then steered to the curve's the plateau's
+ *                 way, gently, until it is there (FC_PLATEAU_RESUME_TICKS).
  *   Last, at/over the plateau's upper bound the target is remembered for the
  *   resume (a settled one, see FC_PLATEAU_STABLE_TICKS). */
 

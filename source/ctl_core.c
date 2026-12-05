@@ -392,50 +392,58 @@ static int clamp_target(int target) {
 }
 
 #if FC_PLATEAU_HOLD
-/* The plateau is in charge: the plateau fan has priority over the curve, and
- * over every rule of steer_closed_loop (escape, skip, park, hold-down, jump
- * guard), which are all tuned for a temperature that moves slowly.
+/* Steering to a fixed fan, used by the plateau (the plateau fan) and by the
+ * landing after it (the curve's fan, see FC_PLATEAU_RESUME_TICKS); these
+ * do not go through the rules of steer_closed_loop, which are tuned for a
+ * temperature that moves slowly.
  *
- * What the console showed: the ICC answers a target moved DOWN fast with a
- * fan kick that dies away slowly (target 75.6 -> 60 C in 3 s with the
- * servo's temp right on it: fan 42 % -> 69 %, and a target chasing the noisy
- * servo temp +-2.5 C every second kept it at 40-55 % with 28 % wanted). A
- * target over the servo's temp lets the fan fall to the console minimum,
- * and in a pause that temp keeps sliding down for minutes.
+ * What the console showed:
+ *   - the ICC answers a target moved DOWN fast with a fan kick that dies
+ *     away slowly (75.6 -> 60 C in 3 s: fan 42 % -> 69 %);
+ *   - a target moved UP drops the fan to the console minimum;
+ *   - the servo's own temp is noisy (+-3 C from the sensor, either way).
+ * A target that chased that temp up at once and down slowly sat on the
+ * noise peaks, and the fan on the console minimum for half a minute with
+ * 28 % wanted ("the temp rises, the fan first drops, then adds").
  *
- * So the target follows the servo's temp, smoothed, at an offset under it
- * (plat_off) that a slow integrator on the settled fan finds; it only comes
- * down gently (FC_PLATEAU_DOWN_C256 a tick, and FC_PLATEAU_SLEW_C256 while
- * the game's target is still far over that temp), and goes up at once. The
- * fan well over the plateau fan puts it over the servo's temp at once. */
-static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
+ * So the target follows the servo's temp, smoothed over ~8 s, at an offset
+ * under it (plat_off) that a slow integrator on the settled fan finds, and
+ * it moves at most FC_PLATEAU_DOWN_C256 / FC_PLATEAU_UP_C256 a tick either
+ * way (FC_PLATEAU_SLEW_C256 down while it is still far over that temp: the
+ * game's target at the start of a pause, the remembered one at a resume).
+ * On the plateau only, the fan well over the plateau fan puts the target
+ * over the servo's temp at once (a kick to kill). */
+static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct, int first,
+                      int lift) {
     const int duty_f = t->duty_f;
     int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw);
-    if (!t->was_holding || cs->plat_ts < 0) {
+    if (first || cs->plat_ts < 0) {
         cs->plat_ts = ts;
         cs->plat_off = 0;
         cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
-        PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
-             in->plat_pct, duty_f, t->temp_raw, ts / 256, in->cmin);
-    } else if (abs(ts - cs->plat_ts) > C256(FC_PLATEAU_TS_SNAP_C)) {
-        cs->plat_ts = ts; /* a real move (the pause's fall), not noise */
+    } else if (lift ? ts < cs->plat_ts - C256(FC_PLATEAU_TS_SNAP_C)
+                    : ts > cs->plat_ts + C256(FC_PLATEAU_TS_SNAP_C)) {
+        /* taken at once: the pause's fall on the plateau, the game's climb
+         * on the landing */
+        cs->plat_ts = ts;
     } else {
-        cs->plat_ts += (ts - cs->plat_ts) / 4;
+        cs->plat_ts += (ts - cs->plat_ts) / 8;
     }
 
-    int err = in->plat_pct - duty_f;
-    if (err < -FC_PLATEAU_LIFT_PCT) {
-        /* well over: over the servo's temp, now */
+    int err = pct - duty_f;
+    int lifted = 0;
+    if (lift && err < -FC_PLATEAU_LIFT_PCT) {
         if (cs->plat_off > -C256(1) / 2)
             cs->plat_off = -C256(1) / 2;
         cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+        lifted = 1;
     } else if (cs->cooldown > 0) {
         cs->cooldown--;
     } else if ((err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT) &&
                (cs->stable_n >= 2 || duty_f <= in->cmin + 1) &&
                /* the target is where the offset puts it: still walking
-                * down there, a bigger offset only winds up */
-               cs->target <= cs->plat_ts - cs->plat_off + C256(1) / 8) {
+                * there, a bigger offset only winds up */
+               abs(cs->target - (cs->plat_ts - cs->plat_off)) <= C256(1) / 4) {
         int step = abs(err) * 256 / FC_PLATEAU_STEP_PCT_PER_C;
         if (step < FC_CTL_FINE_MIN)
             step = FC_CTL_FINE_MIN;
@@ -451,18 +459,42 @@ static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
 
     int want = cs->plat_ts - cs->plat_off;
     int target = cs->target;
-    if (want >= target) {
-        target = want; /* up: never kicks the fan up */
-    } else {
-        int down = target > cs->plat_ts + C256(1) / 2 ? FC_PLATEAU_SLEW_C256 : FC_PLATEAU_DOWN_C256;
+    if (lifted) {
+        /* over the servo's temp as it is now, not the smoothed one */
+        int over = ts + C256(1) / 2;
+        if (target < over)
+            target = over;
+    } else if (want > target) {
+        target = want - target > FC_PLATEAU_UP_C256 ? target + FC_PLATEAU_UP_C256 : want;
+    } else if (want < target && err >= -FC_CTL_DEADBAND_PCT && in->duty_pct < pct &&
+               (lift || (cs->servo_rise < FC_SERVO_RISE_C256 / 2 &&
+                         in->duty_pct < pct - FC_CTL_DEADBAND_UP_PCT))) {
+        /* down only for want of fan, as the fan is now too (the median
+         * trails it by 3 s), and on the landing not while the servo's temp
+         * is still climbing or the fan is: the ICC is adding fan itself */
+        /* the fan on the console minimum: the target is still in "no
+         * action", walking it to the servo's temp changes nothing yet */
+        int floor = in->cmin >= 0 && in->duty_pct <= in->cmin + 1;
+        int down = !lift                                                ? FC_PLATEAU_LAND_DOWN_C256
+                   : target > cs->plat_ts + (floor ? 0 : C256(1) / 2) ? FC_PLATEAU_SLEW_C256
+                                                                    : FC_PLATEAU_DOWN_C256;
         target = target - want > down ? target - down : want;
     }
-    /* small moves are not written: each write of a lower target is a kick */
+    /* small moves are not written */
     if (abs(target - cs->target) < FC_CTL_FINE_MIN)
         target = cs->target;
     target = clamp_target(target);
     cs->tgt_still = target == cs->target ? cs->tgt_still + 1 : 0;
     return target;
+}
+
+/* The plateau is in charge: the plateau fan has priority over the curve. */
+static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
+    if (!t->was_holding)
+        PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
+             in->plat_pct, t->duty_f, t->temp_raw,
+             (in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw)) / 256, in->cmin);
+    return steer_hold(cs, in, t, in->plat_pct, !t->was_holding, 1);
 }
 #endif
 
@@ -482,20 +514,21 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
         return steer_plateau(cs, in, t);
 #endif
 #if FC_PLATEAU_HOLD
-    /* Just resumed: keep the remembered target until the servo's temp has
-     * climbed back (see FC_PLATEAU_RESUME_TICKS). */
+    /* Just resumed: the remembered target is in, and from there the fan is
+     * steered to the curve's like on the plateau, gently (see
+     * FC_PLATEAU_RESUME_TICKS), until it is there. */
     if (cs->resume_n > 0) {
         int held = FC_PLATEAU_RESUME_TICKS - cs->resume_n;
-        int settled = held >= FC_PLATEAU_RESUME_MIN_TICKS && in->c0.temp_c256 >= 0 &&
-                      cs->servo_rise <= FC_PLATEAU_RESUME_SETTLED_C256;
-        if (--cs->resume_n == 0 || settled) {
-            PLOG(cs->plat_log, "ctl: resume hold off after %d s (fan %d%%, want %d%%)", held + 1,
-                 duty_f, cs->desired);
+        int there = held >= FC_PLATEAU_RESUME_MIN_TICKS && cs->stable_n >= 3 &&
+                    cs->servo_rise < FC_SERVO_RISE_C256 / 4 &&
+                    abs(cs->desired - duty_f) <= FC_CTL_DEADBAND_PCT;
+        if (--cs->resume_n == 0 || there) {
+            PLOG(cs->plat_log, "ctl: resume landing done after %d s (fan %d%%, want %d%%)",
+                 held + 1, duty_f, cs->desired);
             cs->resume_n = 0;
             cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         } else {
-            cs->tgt_still++;
-            return cs->target;
+            return steer_hold(cs, in, t, cs->desired, held == 0, 0);
         }
     }
 #endif

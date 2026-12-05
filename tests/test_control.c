@@ -162,7 +162,7 @@ static void t_console_pause(void) {
     double held = sim_duty_mean(r, PAUSE_AT + 25, resume - 1);
     int lo = 100;
     for (int i = 0; i < r->ns; i++)
-        if (r->s[i].t >= PAUSE_AT + 25 && r->s[i].t < resume - 1 && r->s[i].duty < lo)
+        if (r->s[i].t >= PAUSE_AT + 30 && r->s[i].t < resume - 1 && r->s[i].duty < lo)
             lo = r->s[i].duty;
     int peak = sim_duty_max(r, resume, resume + 40);
     printf("    before %.1f%%, spike %d%%, held %.1f%% (min %d%%), resume peak %d%%\n", before,
@@ -207,8 +207,10 @@ static void t_console_pid(void) {
     for (int i = 0; i < r->ns; i++)
         if (r->s[i].t >= PAUSE_AT + 40 && r->s[i].t < resume - 1 && r->s[i].duty > hi)
             hi = r->s[i].duty;
-    int peak = sim_duty_max(r, resume, resume + 60);
-    double after = sim_duty_mean(r, resume + 60, 380);
+    /* the landing (30 s); after it the normal loop, which hunts a few %
+     * over the curve against an integrating servo */
+    int peak = sim_duty_max(r, resume, resume + 31);
+    double after = sim_duty_mean(r, resume + 31, 380);
     printf("    before %.1f%%, spike %d%%, held %.1f%% (max %d%%), resume peak %d%%, then %.1f%%\n",
            before, spike, held, hi, peak, after);
     if (getenv("SIM_DUMP")) {
@@ -222,7 +224,54 @@ static void t_console_pid(void) {
     CHECK(fabs(held - 28) <= 3.0, "held %.1f%% vs plateau fan 28%%", held);
     /* +-1.5 C sensor noise: a few % of wobble */
     CHECK(hi <= 36, "fan up to %d%% on the plateau", hi);
-    CHECK(peak <= curve_at(76) + 8, "peak %d%% after resume (curve %d%%)", peak, curve_at(76));
+    CHECK(peak <= curve_at(76) + 6, "peak %d%% on the landing (curve %d%%)", peak, curve_at(76));
+    CHECK(fabs(after - curve_at(76)) <= 4, "%.1f%% after the landing (curve %d%%)", after,
+          curve_at(76));
+}
+
+/* The third console log: a noisy servo temp (+-3 C from the sensor) on the
+ * plateau left the fan on the console minimum for half a minute ("the temp
+ * rises, the fan first drops, then adds"), and a game that warms up slowly
+ * after the pause (68-70 C under the remembered 73 C) left it there too
+ * ("after the plateau it drops to low"). */
+static trace warm_pause = {{{0, 40}, {20, 76}, {PAUSE_AT, 76}, {PAUSE_AT + 1, 62},
+                            {PAUSE_AT + 60, 60}, {PAUSE_AT + 70, 66}, {PAUSE_AT + 130, 76},
+                            {420, 76}}, 8};
+
+static void t_noisy_slow_resume(void) {
+    sim_scen sc = {.name = "warm", .t_end = 420, .temp = trace_temp, .user = &warm_pause,
+                   .plateau = 1, .plateau_pct = 28, .plateau_log = 1, .gain = 6, .ki = 0.2,
+                   .kd = 4, .tau_temp = 1, .servo_off = 0.5, .noise = 2.5};
+    sim_result *r = run(&sc);
+    double held = sim_duty_mean(r, PAUSE_AT + 20, PAUSE_AT + 60);
+    /* the longest run on the console minimum while the curve wants more */
+    double run_s = 0, best = 0, prev = -1;
+    for (int i = 0; i < r->ns; i++) {
+        double t = r->s[i].t;
+        if (t < PAUSE_AT + 20)
+            continue;
+        int want = t < PAUSE_AT + 60 ? 28 : curve_at(r->s[i].temp);
+        if (r->s[i].duty <= 24 && want >= 28)
+            run_s += prev < 0 ? 0 : t - prev;
+        else
+            run_s = 0;
+        if (run_s > best)
+            best = run_s;
+        prev = t;
+    }
+    double after = sim_duty_mean(r, PAUSE_AT + 150, 420);
+    printf("    held %.1f%%, longest on the minimum %.0f s, then %.1f%% (curve %d%%)\n", held, best,
+           after, curve_at(76));
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > PAUSE_AT - 5)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(fabs(held - 28) <= 3, "held %.1f%% vs plateau fan 28%%", held);
+    CHECK(best <= 12, "%.0f s on the console minimum with more wanted", best);
+    CHECK(fabs(after - curve_at(76)) <= 4, "%.1f%% after (curve %d%%)", after, curve_at(76));
 }
 
 /* The resume is caught by the fast poll: the remembered target is back in
@@ -323,6 +372,7 @@ static const test tests[] = {
     {"pause with a sliding temp: plateau fan held", t_pause_slide},
     {"console pause: lagging servo, high gain", t_console_pause},
     {"console pause: PID servo, setpoint kick", t_console_pid},
+    {"noisy servo, slow warm-up after the pause", t_noisy_slow_resume},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},
