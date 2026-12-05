@@ -58,11 +58,11 @@ static void plant_step(double dt) {
     double over = tf - icc_target / 256.0;
     double ask = floor_pct() + (over > 0 ? gain() * over : 0);
     if (W->ki > 0 || W->kd > 0) {
-        /* PID: P on the error both ways, integral kept >= 0, derivative of
-         * the error (setpoint kick) through a 3 s filter */
+        /* PID: P on the error both ways, integral kept >= int_min, derivative
+         * of the error (setpoint kick) through a 3 s filter */
         s_int += W->ki * over * dt;
-        if (s_int < 0)
-            s_int = 0;
+        if (s_int < W->int_min)
+            s_int = W->int_min;
         if (s_int > 77)
             s_int = 77;
         s_dfilt += ((over - s_eprev) / dt - s_dfilt) * dt / 3.0;
@@ -272,6 +272,11 @@ void sim_run(sim_loop_fn loop, volatile sig_atomic_t *running, const sim_scen *s
     st.cfg.plateau = sc->plateau;
     st.cfg.plateau_pct = sc->plateau_pct ? sc->plateau_pct : FC_PLATEAU_DEF_PCT;
     st.cfg.plateau_log = sc->plateau_log;
+    if (sc->points) {
+        st.cfg.points_count = sc->points_count;
+        memcpy(st.cfg.points, sc->points, sc->points_count * sizeof *sc->points);
+        fc_sanitize(&st.cfg);
+    }
 
     *running = 1;
     loop(&st);

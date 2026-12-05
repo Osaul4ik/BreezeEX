@@ -248,7 +248,10 @@ static void t_noisy_slow_resume(void) {
     double run_s = 0, best = 0, prev = -1;
     for (int i = 0; i < r->ns; i++) {
         double t = r->s[i].t;
-        if (t < PAUSE_AT + 20)
+        /* the plateau and the landing (the temp is back at 70 C ~80 s in,
+         * the landing is 30 s at most); after it the normal loop and its
+         * jump guard, which this sensor noise sets off */
+        if (t < PAUSE_AT + 20 || t > PAUSE_AT + 112)
             continue;
         int want = t < PAUSE_AT + 60 ? 28 : curve_at(r->s[i].temp);
         if (r->s[i].duty <= 24 && want >= 28)
@@ -291,6 +294,66 @@ static void t_game_at_hi(void) {
            sim_log_has(r, "plateau fan") ? "started" : "never started");
     CHECK(!sim_log_has(r, "plateau fan"), "the plateau started with the game at 67-70 C");
     CHECK(fabs(m - curve_at(68)) <= 4, "mean %.1f%% vs curve %d%%", m, curve_at(68));
+}
+
+/* The fifth console log: after a short pause the game climbed back 70 ->
+ * 78 C over ~25 s; the landing chased the servo's temp up (target 69.6 ->
+ * 76.1 C) and the fan sat on the console minimum the whole 30 s with
+ * 33-38 % wanted. */
+static trace climb_back = {{{0, 40}, {20, 71}, {PAUSE_AT, 71}, {PAUSE_AT + 1, 60},
+                           {PAUSE_AT + 14, 58}, {PAUSE_AT + 15, 70}, {PAUSE_AT + 42, 78},
+                           {320, 78}}, 8};
+
+/* The user's curve from the console log: steeper than the default one. */
+static const curve_point user_curve[] = {{50, 13}, {55, 24}, {60, 26}, {65, 29},
+                                         {70, 33}, {74, 34}, {77, 37}, {80, 40}};
+#define USER_N ((int)(sizeof user_curve / sizeof *user_curve))
+
+static int user_at(int temp_c) {
+    curve_config c;
+    fc_defaults(&c);
+    c.points_count = USER_N;
+    memcpy(c.points, user_curve, sizeof user_curve);
+    fc_sanitize(&c);
+    return fc_evaluate(&c, temp_c);
+}
+
+static void t_climb_back(void) {
+    double resume = PAUSE_AT + 15;
+    sim_scen sc = {.points = user_curve, .points_count = USER_N, .name = "climb", .t_end = 320, .temp = trace_temp, .user = &climb_back,
+                   .plateau = 1, .plateau_pct = 30, .plateau_log = 1, .gain = 5, .ki = 0.5,
+                   .int_min = -30, .tau_temp = 1, .servo_off = 0.5, .noise = 1};
+    const char *e;
+    if ((e = getenv("SIM_GAIN"))) sc.gain = atof(e);
+    if ((e = getenv("SIM_KI"))) sc.ki = atof(e);
+    if ((e = getenv("SIM_KD"))) sc.kd = atof(e);
+    if ((e = getenv("SIM_OFF"))) sc.servo_off = atof(e);
+    if ((e = getenv("SIM_NOISE"))) sc.noise = atof(e);
+    if ((e = getenv("SIM_TAU"))) sc.tau_temp = atof(e);
+    if ((e = getenv("SIM_IMIN"))) sc.int_min = atof(e);
+    sim_result *r = run(&sc);
+    double land = sim_duty_mean(r, resume + 8, resume + 30);
+    int lo_run = 0, run_n = 0;
+    for (int i = 0; i < r->ns; i++) {
+        if (r->s[i].t < resume || r->s[i].t > resume + 30)
+            continue;
+        run_n = r->s[i].duty <= 24 ? run_n + 1 : 0;
+        if (run_n > lo_run)
+            lo_run = run_n;
+    }
+    int peak = sim_duty_max(r, resume, resume + 40);
+    printf("    landing %.1f%% (curve %d-%d%%), longest on the minimum %d s, peak %d%%\n", land,
+           user_at(70), user_at(78), lo_run, peak);
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > PAUSE_AT - 5 && r->s[i].t < resume + 60)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(lo_run <= 5, "%d s on the console minimum on the landing", lo_run);
+    CHECK(land >= user_at(70) - 4, "landing %.1f%% vs curve %d%%", land, user_at(70));
+    CHECK(peak <= user_at(78) + 12, "peak %d%% (curve %d%%)", peak, user_at(78));
 }
 
 /* The resume is caught by the fast poll: the remembered target is back in
@@ -393,6 +456,7 @@ static const test tests[] = {
     {"console pause: PID servo, setpoint kick", t_console_pid},
     {"noisy servo, slow warm-up after the pause", t_noisy_slow_resume},
     {"game at 67-70 C: no plateau flapping", t_game_at_hi},
+    {"climb back after a pause: landing adds fan", t_climb_back},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},

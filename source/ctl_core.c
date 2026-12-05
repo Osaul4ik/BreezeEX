@@ -422,19 +422,24 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
                       int lift) {
     const int duty_f = t->duty_f;
     int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw);
+    int ts_was = cs->plat_ts;
     if (first || cs->plat_ts < 0) {
         cs->plat_ts = ts;
-        cs->plat_off = 0;
+        /* the plateau starts from the servo's temp (the game's target is far
+         * over it), the landing from the target as it is: from the servo's
+         * temp it chased the game's climb up and left the fan on the
+         * minimum for 30 s */
+        cs->plat_off = lift ? 0 : ts - cs->target;
         cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
-    } else if (lift ? ts < cs->plat_ts - C256(FC_PLATEAU_TS_SNAP_C)
-                    : ts > cs->plat_ts + C256(FC_PLATEAU_TS_SNAP_C)) {
-        /* taken at once: the pause's fall on the plateau, the game's climb
-         * on the landing */
-        cs->plat_ts = ts;
+    } else if (lift && ts < cs->plat_ts - C256(FC_PLATEAU_TS_SNAP_C)) {
+        cs->plat_ts = ts; /* the pause's fall, taken at once */
     } else {
-        cs->plat_ts += (ts - cs->plat_ts) / 8;
+        /* the landing follows the game's climb faster (~4 s) */
+        cs->plat_ts += (ts - cs->plat_ts) / (lift ? 8 : 4);
     }
 
+    /* the smoothed temp climbing: the raw one is too noisy to say */
+    int climbing = ts_was >= 0 && !first && cs->plat_ts - ts_was >= C256(1) / 8;
     int err = pct - duty_f;
     int lifted = 0;
     if (lift && err < -FC_PLATEAU_LIFT_PCT) {
@@ -446,9 +451,13 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         cs->cooldown--;
     } else if ((err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT) &&
                (cs->stable_n >= 2 || duty_f <= in->cmin + 1) &&
-               /* the target is where the offset puts it: still walking
-                * there, a bigger offset only winds up */
-               abs(cs->target - (cs->plat_ts - cs->plat_off)) <= C256(1) / 4) {
+               /* still walking down to where the offset puts it: a bigger
+                * offset only winds up */
+               cs->target <= cs->plat_ts - cs->plat_off + C256(1) / 4) {
+        /* the step is from the target as it is (held under the offset's
+         * place while the fan was right) */
+        if (cs->target < cs->plat_ts - cs->plat_off)
+            cs->plat_off = cs->plat_ts - cs->target;
         int step = abs(err) * 256 / FC_PLATEAU_STEP_PCT_PER_C;
         if (step < FC_CTL_FINE_MIN)
             step = FC_CTL_FINE_MIN;
@@ -464,15 +473,48 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
 
     int want = cs->plat_ts - cs->plat_off;
     int target = cs->target;
+    /* "far over the servo's temp" on the landing: over the smoothed one and
+     * the one now, which a game jumping back is already at */
+    int ts_hi = ts > cs->plat_ts ? ts : cs->plat_ts;
+    int on_min = in->cmin >= 0 && in->duty_pct <= in->cmin + 1;
+    /* the landing's hold point: the servo's temp less the learned gain's
+     * worth of the wanted fan (an integrating servo learns a big gain and
+     * holds near its temp) */
+    int hold = -1;
+    if (!lift && cs->gain_x16 > 0 && in->cmin >= 0 && pct > in->cmin) {
+        int off = (pct - in->cmin) * 256 * 16 / cs->gain_x16;
+        if (off > C256(FC_PLATEAU_OFF_MAX_C))
+            off = C256(FC_PLATEAU_OFF_MAX_C);
+        hold = ts_hi - off;
+    }
     if (lifted) {
         /* over the servo's temp as it is now, not the smoothed one */
         int over = ts + C256(1) / 2;
         if (target < over)
             target = over;
-    } else if (want > target) {
+    } else if (!lift && on_min && err > FC_CTL_DEADBAND_UP_PCT &&
+               target > ts_hi - C256(FC_PLATEAU_PULL_C)) {
+        /* the landing with the fan stuck on the console minimum at or over
+         * the target: the servo's integral wound down on the plateau and a
+         * climbing temp unwinds it too slowly (30 s on 23 % on the console),
+         * so pull the target under the servo's temp, a bounded way */
+        int lo = ts_hi - C256(FC_PLATEAU_PULL_C);
+        if (target > ts_hi)
+            target = ts_hi;
+        target = target - lo > FC_PLATEAU_LAND_DOWN_C256 ? target - FC_PLATEAU_LAND_DOWN_C256 : lo;
+    } else if (!lift && hold >= 0 && !on_min && in->duty_pct >= pct - FC_CTL_DEADBAND_UP_PCT &&
+               target < hold - C256(1) / 4) {
+        /* the fan is back near the wanted one: catch it at the hold point
+         * before the unwound integral runs it over */
+        target = hold - target > FC_PLATEAU_SLEW_C256 ? target + FC_PLATEAU_SLEW_C256 : hold;
+        cs->plat_off = cs->plat_ts - target;
+    } else if (want > target && err < -FC_CTL_DEADBAND_PCT) {
+        /* up only for too much fan: a target chasing the servo's temp up
+         * leaves the fan on the console minimum */
         target = want - target > FC_PLATEAU_UP_C256 ? target + FC_PLATEAU_UP_C256 : want;
     } else if (want < target && err >= -FC_CTL_DEADBAND_PCT && in->duty_pct < pct &&
-               (lift || (cs->servo_rise < FC_SERVO_RISE_C256 / 2 &&
+               /* a climbing temp adds fan only once the target is near it */
+               (lift || ((!climbing || target > ts_hi + C256(1)) &&
                          in->duty_pct < pct - FC_CTL_DEADBAND_UP_PCT))) {
         /* down only for want of fan, as the fan is now too (the median
          * trails it by 3 s), and on the landing not while the servo's temp
@@ -484,8 +526,8 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         if (!lift) /* the landing: the remembered target is trusted, but one
                     * far over the servo's temp with the fan on the minimum
                     * is stale (a game warming up slowly), walk it faster */
-            down = floor && target > cs->plat_ts + C256(1) ? FC_PLATEAU_SLEW_C256
-                                                            : FC_PLATEAU_LAND_DOWN_C256;
+            down = floor && target > ts_hi + C256(1) ? FC_PLATEAU_SLEW_C256
+                                                      : FC_PLATEAU_LAND_DOWN_C256;
         else
             down = target > cs->plat_ts + (floor ? 0 : C256(1) / 2) ? FC_PLATEAU_SLEW_C256
                                                                      : FC_PLATEAU_DOWN_C256;

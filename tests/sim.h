@@ -34,7 +34,15 @@ typedef struct sim_scen {
      * fast kicks the fan up (seen on the console: 75 -> 60 C in 3 s, fan
      * 42 % -> 69 %, then a slow decay). */
     double ki, kd;
+    /* Lowest the integral winds, % (<= 0). Below zero the servo winds down
+     * while the fan sits on the minimum with the target over its temp, and
+     * then keeps the fan there until the temp has been over the target for
+     * a while (seen on the console: a landing chasing the temp up left the
+     * fan on 23 % for 30 s at 2 C over the target). */
+    double int_min;
     double noise;      /* +- C of sensor noise, a new value every 0.7 s */
+    const curve_point *points; /* the user's curve; NULL = the default one */
+    int points_count;
 } sim_scen;
 
 typedef struct sim_write {

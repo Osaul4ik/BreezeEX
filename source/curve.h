@@ -114,7 +114,7 @@
  * tick, or FC_PLATEAU_SLEW_C256 (1 C) down while it is still far over the
  * servo's temp. Its offset under that temp moves in steps on the settled
  * fan: the error over FC_PLATEAU_STEP_PCT_PER_C (% per C; 5 % short is
- * 0.25 C), at most FC_PLATEAU_STEP_MAX_C256 (0.3 C), within
+ * 0.25 C), at most FC_PLATEAU_STEP_MAX_C256 (0.5 C), within
  * +-FC_PLATEAU_OFF_MAX_C. On the plateau, the fan more than
  * FC_PLATEAU_LIFT_PCT over the plateau fan puts the target over the servo's
  * temp at once. */
@@ -124,12 +124,14 @@
 /* On the landing after a resume the remembered target is trusted: it only
  * comes down this much a tick (0.25 C), never the 1 C slew. */
 #define FC_PLATEAU_LAND_DOWN_C256 64
+/* The landing pulls a target the fan is stuck under at most this far under
+ * the servo's temp, C. */
+#define FC_PLATEAU_PULL_C 3
 #define FC_PLATEAU_STEP_PCT_PER_C 20
-#define FC_PLATEAU_STEP_MAX_C256 77
+#define FC_PLATEAU_STEP_MAX_C256 128
 #define FC_PLATEAU_OFF_MAX_C 4
-/* The servo's temp is smoothed against noise, but a move this big (C) is
- * taken at once: a fall on the plateau (the start of a pause), a climb on
- * the landing after it (the game warming back up). */
+/* The servo's temp is smoothed against noise, but a fall this big (C) on
+ * the plateau is taken at once: the start of a pause. */
 #define FC_PLATEAU_TS_SNAP_C 2
 #define FC_PLATEAU_LIFT_PCT 10
 /* The target remembered for the resume is one that has stayed put for this
