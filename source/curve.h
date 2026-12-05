@@ -27,6 +27,9 @@
 #define FC_CTL_DEADBAND_UP_PCT 2 /* fan under the curve by more -> more fan */
 /* Fine steps (1/256 C): half of what the error needs at the ICC gain,
  * clamped, then a short settle. */
+#ifndef FC_CTL_STEP_NUM
+#define FC_CTL_STEP_NUM 128 /* a step is this/256 of the C the error needs at the learned gain */
+#endif
 #define FC_CTL_FINE_MIN 8   /* ~0.03 C */
 #define FC_CTL_FINE_MAX 512 /* 2 C */
 #define FC_CTL_FINE_COOLDOWN_TICKS 3
@@ -67,7 +70,12 @@
 #define FC_JUMP_GUARD 1
 #define FC_JUMP_MINUTES 30
 #define FC_JUMP_BUCKET_TICKS 60 /* one control tick is ~1 s */
-#define FC_JUMP_MIN_C 4
+#define FC_JUMP_MIN_C 8
+/* The guard holds for this many ticks at most per stay under the jump temp.
+ * A pause or a menu is over in seconds; a temp that stays down is a real
+ * cooldown (the game got lighter), and the fan then slides down with it
+ * (FC_RAMP_*) instead of sitting on the console minimum under the curve. */
+#define FC_JUMP_HOLD_TICKS 20
 /* Plateau. Pausing a game drops the temp from the gaming range into
  * FC_PLATEAU_LO_C..FC_PLATEAU_HI_C. Once the temp has held FC_PLATEAU_HI_C or
  * more for FC_PLATEAU_ARM_TICKS in a row (a single noisy reading never arms
@@ -159,6 +167,21 @@
 #ifndef FC_PLATEAU_RESET_CLEARS
 #define FC_PLATEAU_RESET_CLEARS 1
 #endif
+/* The fan speed is ramped, not jumped. The duty the controller steers to
+ * (ctl_state.desired) follows the curve's duty (ctl_state.goal) by 1 % per
+ * FC_RAMP_UP_TICKS ticks upward and 1 % per FC_RAMP_DOWN_TICKS downward, so
+ * a temp that wanders (75 C at 36 % -> 71 C at 31 % -> the plateau at 28 %)
+ * brings the fan down in a slow slide instead of stepping through the values
+ * as the temp wanders, and the fan does not keep going loud-quiet-loud. Up is
+ * quicker: a warm game needs the cooling. From FC_RAMP_FAST_C up the ramp is
+ * off going up (1 % a tick). Both are ticks (~1 s). */
+#ifndef FC_RAMP_DOWN_TICKS
+#define FC_RAMP_DOWN_TICKS 10
+#endif
+#ifndef FC_RAMP_UP_TICKS
+#define FC_RAMP_UP_TICKS 2
+#endif
+#define FC_RAMP_FAST_C 80
 /* Raw temp this far under the EMA counts as a dip (loading screens drop the
  * CPU ~10-15 C for a second or two). After it ends, steps that lower the
  * target wait this many ticks for the ICC duty to recover on its own. */

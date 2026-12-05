@@ -126,6 +126,7 @@ static int gain_sample_x16(const fan_channel *c, int duty_pct, int floor_pct) {
 
 void ctl_init(ctl_state *cs) {
     memset(cs, 0, sizeof *cs);
+    cs->goal = -1;
     cs->desired = -1;
     cs->pending = -1;
     cs->target = -1;
@@ -141,7 +142,9 @@ void ctl_init(ctl_state *cs) {
 }
 
 void ctl_reset(ctl_state *cs) {
+    cs->goal = -1;
     cs->desired = -1;
+    cs->ramp_n = 0;
     cs->pending = -1;
     cs->pending_n = 0;
     cs->target = -1;
@@ -170,7 +173,9 @@ void ctl_forget_plateau(ctl_state *cs) {
              cs->ph.held_n);
     if (cs->ph.holding) {
         /* the plateau fan was the demand: start over from the curve */
+        cs->goal = -1;
         cs->desired = -1;
+        cs->ramp_n = 0;
         cs->pending = -1;
         cs->pending_n = 0;
     }
@@ -263,20 +268,20 @@ static void pick_desired(ctl_state *cs, const ctl_input *in, const tick *t) {
 #if FC_PLATEAU_HOLD
     /* When the plateau ends, the demand starts over from the curve. */
     if (!t->plat_frozen && t->was_holding)
-        cs->desired = -1;
+        cs->goal = -1;
 #endif
-    if (cs->desired < 0) {
-        cs->desired = want;
-    } else if (want > cs->desired) {
-        cs->desired = want;
+    if (cs->goal < 0) {
+        cs->goal = want;
+    } else if (want > cs->goal) {
+        cs->goal = want;
         cs->pending = -1;
         cs->pending_n = 0;
-    } else if (want < cs->desired) {
+    } else if (want < cs->goal) {
         if (want > cs->pending)
             cs->pending = want;
         cs->pending_n++;
         if (cs->pending_n >= 3) {
-            cs->desired = cs->pending;
+            cs->goal = cs->pending;
             cs->pending = -1;
             cs->pending_n = 0;
         }
@@ -291,11 +296,33 @@ static void pick_desired(ctl_state *cs, const ctl_input *in, const tick *t) {
      * HI raises the fan instead of leaving it on the plateau fan. */
     if (t->plat_frozen) {
         int curve_p = fc_evaluate(in->cfg, t->temp_raw);
-        cs->desired = curve_p > in->plat_pct ? curve_p : in->plat_pct;
+        cs->goal = curve_p > in->plat_pct ? curve_p : in->plat_pct;
         cs->pending = -1;
         cs->pending_n = 0;
     }
 #endif
+}
+
+/* The duty to reach follows the goal slowly (see FC_RAMP_DOWN_TICKS). It
+ * starts from what the fan is doing, so a start, a console reset or the end
+ * of the curve being off does not begin with a jump either. */
+static void ramp_desired(ctl_state *cs, const ctl_input *in, const tick *t) {
+    if (cs->desired < 0) {
+        cs->desired = in->duty_pct >= 0 ? in->duty_pct : cs->goal;
+        cs->ramp_n = 0;
+    }
+    if (cs->goal == cs->desired) {
+        cs->ramp_n = 0;
+        return;
+    }
+    int up = cs->goal > cs->desired;
+    int period = up ? FC_RAMP_UP_TICKS : FC_RAMP_DOWN_TICKS;
+    if (up && t->temp_raw >= FC_RAMP_FAST_C)
+        period = 1;
+    if (++cs->ramp_n >= period) {
+        cs->desired += up ? 1 : -1;
+        cs->ramp_n = 0;
+    }
 }
 
 /* Control runs on the median of the last 7 duty samples, not the raw reading
@@ -368,6 +395,11 @@ static int jump_guard(ctl_state *cs, const ctl_input *in, const tick *t, int new
     if (t->plat_frozen)
         guarded = 0;
 #endif
+    /* Only for a short stay: a pause is over in seconds, a temp that stays
+     * down is a cooldown, and the fan must follow it down. */
+    cs->guard_n = guarded ? cs->guard_n + 1 : 0;
+    if (cs->guard_n > FC_JUMP_HOLD_TICKS)
+        guarded = 0;
     if (guarded) {
         int want_p = fc_evaluate(in->cfg, jump_c);
         int cap = C256(jump_c + 1);
@@ -501,8 +533,15 @@ static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
         else if (err <= FC_CTL_DEADBAND_UP_PCT)
             target = want - target > FC_PLATEAU_UP_C256 ? target + FC_PLATEAU_UP_C256 : want;
     } else {
-        int down = target > cs->plat_ts + C256(1) / 2 ? FC_PLATEAU_SLEW_C256 : FC_PLATEAU_DOWN_C256;
-        target = target - want > down ? target - down : want;
+        /* Far over the servo's temp the ICC does nothing, so the target may
+         * come down to just over it at once; from there on, gently. */
+        int free_to = cs->plat_ts + C256(2);
+        if (target > free_to)
+            target = want > free_to ? want : free_to;
+        if (target > want) {
+            int down = target > cs->plat_ts + C256(1) / 2 ? FC_PLATEAU_SLEW_C256 : FC_PLATEAU_DOWN_C256;
+            target = target - want > down ? target - down : want;
+        }
     }
     /* small moves are not written: each write of a lower target is a kick */
     if (abs(target - cs->target) < FC_CTL_FINE_MIN)
@@ -635,7 +674,7 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     } else if (adje != 0 && !skip && !hold_down) {
         /* Proportional step, about half of what the error needs at the learned
          * ICC gain (% of duty per C). */
-        int step = abs(adje) * 128 * 16 / cs->gain_x16;
+        int step = abs(adje) * FC_CTL_STEP_NUM * 16 / cs->gain_x16;
         if (step < FC_CTL_FINE_MIN)
             step = FC_CTL_FINE_MIN;
         if (step > FC_CTL_FINE_MAX)
@@ -676,6 +715,7 @@ int ctl_tick(ctl_state *cs, const ctl_input *in) {
     track_temp(cs, &t);
     plateau_stage(cs, in, &t);
     pick_desired(cs, in, &t);
+    ramp_desired(cs, in, &t);
     filter_duty(cs, in, &t);
     track_servo(cs, in);
     learn_gain(cs, in);

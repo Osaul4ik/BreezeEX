@@ -14,10 +14,13 @@
  *                   raw and EMA), the jump-guard history, the loading-screen
  *                   dip hold.
  *   plateau_stage   game-pause plateau: arm / hold / release (curve.h).
- *   pick_desired    the duty to reach: the curve at the demand temp, up at
- *                   once, down only after 3 lower readings; while the plateau
- *                   holds, the larger of the plateau fan and the curve at
- *                   the raw temp.
+ *   pick_desired    the duty the curve wants (goal): the curve at the demand
+ *                   temp, up at once, down only after 3 lower readings;
+ *                   while the plateau holds, the larger of the plateau fan
+ *                   and the curve at the raw temp. The duty to reach
+ *                   (desired) follows it by 1 % per FC_RAMP_UP_TICKS up and
+ *                   FC_RAMP_DOWN_TICKS down: the fan slides, it does not
+ *                   jump with every wander of the temp.
  *   filter_duty     median of the last 7 duty readings, its trend, how long
  *                   it has been settled.
  *   learn_gain      the ICC gain (% duty per C over the target) from channel
@@ -97,7 +100,9 @@ typedef struct plateau_hold {
 #endif
 
 typedef struct ctl_state {
-    int desired;   /* duty to reach, %, -1 none */
+    int goal;      /* duty the curve wants (plateau fan as the floor), %, -1 none */
+    int desired;   /* duty to reach: goal, ramped (FC_RAMP_*_TICKS), %, -1 none */
+    int ramp_n;    /* ticks since desired last moved */
     int pending;   /* highest of the current run of lower readings */
     int pending_n;
     int target;    /* last target decided, 1/256 C, -1 = not set */
@@ -118,6 +123,7 @@ typedef struct ctl_state {
 #if FC_JUMP_GUARD
     jump_hist jh;
     int guard_on;
+    int guard_n;  /* ticks the temp has been under the jump temp */
 #endif
 #if FC_PLATEAU_HOLD
     plateau_hold ph;

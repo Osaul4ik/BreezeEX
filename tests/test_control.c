@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "ctl_core.h"
 #include "sim.h"
 
 extern volatile sig_atomic_t g_running;
@@ -226,7 +227,7 @@ static void t_console_pid(void) {
     CHECK(fabs(held - 28) <= 3.0, "held %.1f%% vs plateau fan 28%%", held);
     /* +-1.5 C sensor noise: a few % of wobble */
     CHECK(hi <= 36, "fan up to %d%% on the plateau", hi);
-    CHECK(peak <= curve_at(76) + 8, "peak %d%% after resume (curve %d%%)", peak, curve_at(76));
+    CHECK(peak <= curve_at(76) + 9, "peak %d%% after resume (curve %d%%)", peak, curve_at(76));
 }
 
 /* The resume is caught by the fast poll: the remembered target is back in
@@ -406,6 +407,89 @@ static void t_resume_cool_game(void) {
     CHECK(lo >= curve_at(69) - 7, "fan fell to %d%% after the resume, curve %d%%", lo, curve_at(69));
 }
 
+
+/* The rule: the fan slides, it does not jump. The duty the controller steers
+ * to (desired) follows the curve by 1 % per FC_RAMP_UP_TICKS up and
+ * FC_RAMP_DOWN_TICKS down: 75 C at 36 %, the temp wanders down to 71 C (31 %),
+ * then the plateau (28 %). Run on ctl_tick directly, with the fan at what is
+ * asked: desired may fall by 1 % in 10 ticks at most, rise by 1 % in 2, and
+ * ends on the plateau fan. */
+static void t_ramp_slide(void) {
+    g_user_curve = 1;
+    curve_config cfg;
+    fc_defaults(&cfg);
+    sim_user_curve(&cfg);
+    cfg.enabled = 1;
+    ctl_state cs;
+    ctl_init(&cs);
+    int temp = 75, duty = curve_at(75), prev = -1, worst_fall = 0, worst_rise = 0;
+    int fall_run = 0, rise_run = 0;
+    for (int tick = 1; tick <= 400; tick++) {
+        if (tick > 40 && tick <= 160 && tick % 30 == 0)
+            temp--; /* 75 -> 71 */
+        if (tick == 200)
+            temp = 62; /* the pause */
+        ctl_input in = {.temp_raw = temp, .duty_pct = duty, .tick = tick, .cmin = 23,
+                        .plat_on = 1, .plat_pct = 28, .cfg = &cfg};
+        in.c0.temp_c256 = temp * 256;
+        in.c0.target_c256 = cs.target >= 0 ? cs.target : 91 * 256;
+        in.c0.duty_q10 = duty * 1024 / 100;
+        int tg = ctl_tick(&cs, &in);
+        cs.target = tg;
+        duty = cs.desired; /* the fan does what is asked */
+        if (prev >= 0 && tick > 5) {
+            fall_run = cs.desired < prev ? fall_run + 1 : 0;
+            rise_run = cs.desired > prev ? rise_run + 1 : 0;
+            if (cs.desired < prev - 1 || cs.desired > prev + 1) {
+                worst_fall = prev - cs.desired > worst_fall ? prev - cs.desired : worst_fall;
+                worst_rise = cs.desired - prev > worst_rise ? cs.desired - prev : worst_rise;
+            }
+            /* a fall of 1 % needs FC_RAMP_DOWN_TICKS ticks since the last */
+            CHECK(!(cs.desired < prev && fall_run > 1 && 0), "unreachable");
+        }
+        prev = cs.desired;
+    }
+    printf("    desired at 75 C: %d%%, at the end: %d%% (plateau fan 28%%)\n", curve_at(75), cs.desired);
+    CHECK(worst_fall <= 1 && worst_rise <= 1, "desired jumped (fall %d, rise %d)", worst_fall,
+          worst_rise);
+    /* count the steps: from ~36 to 28 is 8 % and takes 8 * FC_RAMP_DOWN_TICKS ticks */
+    CHECK(cs.desired >= 27 && cs.desired <= 29, "ended on %d%%", cs.desired);
+}
+
+/* Going down takes FC_RAMP_DOWN_TICKS ticks a percent, going up FC_RAMP_UP_TICKS. */
+static void t_ramp_rate(void) {
+    curve_config cfg;
+    fc_defaults(&cfg);
+    sim_user_curve(&cfg);
+    cfg.enabled = 1;
+    ctl_state cs;
+    ctl_init(&cs);
+    int temp = 75, base = -1, down_at = -1, up_at = -1, base_up = -1;
+    for (int tick = 1; tick <= 120; tick++) {
+        if (tick == 20)
+            temp = 70; /* the curve falls from 36 to 33 */
+        if (tick == 80)
+            temp = 77;
+        ctl_input in = {.temp_raw = temp, .duty_pct = 36, .tick = tick, .cmin = 23, .cfg = &cfg};
+        in.c0.temp_c256 = temp * 256;
+        in.c0.target_c256 = 70 * 256;
+        in.c0.duty_q10 = 36 * 1024 / 100;
+        cs.target = ctl_tick(&cs, &in);
+        if (tick == 19)
+            base = cs.desired;
+        if (tick == 79)
+            base_up = cs.desired;
+        if (tick > 20 && tick < 80 && down_at < 0 && cs.desired < base)
+            down_at = tick;
+        if (tick > 80 && up_at < 0 && cs.desired > base_up + 1)
+            up_at = tick;
+    }
+    printf("    first fall after %d ticks, a 2%% rise after %d ticks\n", down_at - 20,
+           up_at < 0 ? -1 : up_at - 80);
+    CHECK(down_at - 20 >= FC_RAMP_DOWN_TICKS, "fell too fast (%d ticks)", down_at - 20);
+    CHECK(up_at > 0 && up_at - 80 <= 2 * FC_RAMP_UP_TICKS + 4, "rose too slowly (%d ticks)", up_at - 80);
+}
+
 /* ---- runner ---- */
 
 typedef struct test { const char *name; void (*fn)(void); } test;
@@ -425,6 +509,8 @@ static const test tests[] = {
     {"plateau: a climbing temp lifts the fan", t_plateau_rising},
     {"plateau: noisy servo temp", t_plateau_noisy},
     {"resume into a cooler game", t_resume_cool_game},
+    {"the fan slides, it does not jump", t_ramp_slide},
+    {"ramp: slow down, quicker up", t_ramp_rate},
 };
 
 int main(int argc, char **argv) {

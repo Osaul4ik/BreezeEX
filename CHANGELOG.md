@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**The fan slides, it does not jump**
+- **The duty Breeze steers to is ramped:** 1% per 10 s down, 1% per 2 s up (1% a second from 80 C), starting from what the fan is doing. 75 C at 36% -> 71 C at 31% -> plateau 28% is now a slow slide with no step through the values as the temp wanders. `FC_RAMP_DOWN_TICKS`, `FC_RAMP_UP_TICKS` and `FC_RAMP_FAST_C` in `curve.h`.
+- **The jump guard no longer parks the fan on the console minimum.** It starts 8 C under the temp the console keeps coming back to (was 4) and holds 20 s at most per stay (`FC_JUMP_HOLD_TICKS`): a pause is over in seconds, and a temp that stays down is a real cooldown.
+- On the plateau the target drops to just over the servo's temp at once (the ICC does nothing there) and slides on from it.
+
 **Fan on the plateau and after it**
 - **A warming game no longer drops the fan first.** The plateau fan is now a floor: while the plateau holds, the fan follows the larger of it and the curve at the current temp. Before, a temp climbing under 70 C moved the target up after the servo's temp at once, the fan fell to the console minimum, and only came back when the servo passed the target.
 - **A noisy servo temp no longer parks the fan on the minimum.** The target used to jump up with every spike and come down slowly, so it sat on the upper swings (23% for half a minute with 28% wanted). The servo's temp is smoothed both ways now, a fall is taken at once only when it shows twice in a row, and the target is raised at most 0.3 C a tick and never while the fan is short.
