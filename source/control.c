@@ -123,7 +123,8 @@ void *fc_control_loop(void *arg) {
             for (int i = 0; i < FC_PLATEAU_FAST_HZ && g_running; i++) {
                 usleep(1000000 / FC_PLATEAU_FAST_HZ);
                 int t = fan_read_temp_c();
-                if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target == cs.ph.target)
+                /* never down: a target dropped at once kicks the fan up */
+                if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target >= cs.ph.target)
                     continue;
                 int still_on, rc = 0;
                 app_lock(st);

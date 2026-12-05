@@ -274,6 +274,25 @@ static void t_noisy_slow_resume(void) {
     CHECK(fabs(after - curve_at(76)) <= 4, "%.1f%% after (curve %d%%)", after, curve_at(76));
 }
 
+/* The fourth console log: a game running right at the plateau's upper
+ * bound (67-70 C) flipped the plateau on and off every second, each resume
+ * dropped the target ~6 C to a stale remembered one and the fan climbed to
+ * 53 % with the curve at 33 %. */
+static trace at_hi = {{{0, 40}, {20, 72}, {60, 72}, {70, 68.5}, {300, 68.5}}, 5};
+
+static void t_game_at_hi(void) {
+    sim_scen sc = {.name = "at_hi", .t_end = 300, .temp = trace_temp, .user = &at_hi,
+                   .plateau = 1, .plateau_pct = 30, .plateau_log = 1, .gain = 6, .ki = 0.2,
+                   .kd = 4, .tau_temp = 1, .servo_off = 0.5, .noise = 1.5};
+    sim_result *r = run(&sc);
+    double m = sim_duty_mean(r, 120, 300);
+    int hi = sim_duty_max(r, 120, 300);
+    printf("    mean %.1f%%, max %d%% (curve %d%%), plateau %s\n", m, hi, curve_at(68),
+           sim_log_has(r, "plateau fan") ? "started" : "never started");
+    CHECK(!sim_log_has(r, "plateau fan"), "the plateau started with the game at 67-70 C");
+    CHECK(fabs(m - curve_at(68)) <= 4, "mean %.1f%% vs curve %d%%", m, curve_at(68));
+}
+
 /* The resume is caught by the fast poll: the remembered target is back in
  * the fan within 0.15 s of the temperature crossing HI. */
 static void t_fast_poll(void) {
@@ -373,6 +392,7 @@ static const test tests[] = {
     {"console pause: lagging servo, high gain", t_console_pause},
     {"console pause: PID servo, setpoint kick", t_console_pid},
     {"noisy servo, slow warm-up after the pause", t_noisy_slow_resume},
+    {"game at 67-70 C: no plateau flapping", t_game_at_hi},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},

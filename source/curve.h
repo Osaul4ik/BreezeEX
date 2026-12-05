@@ -101,6 +101,10 @@
 #define FC_PLATEAU_HI_C 70
 #define FC_PLATEAU_LO_C 55
 #define FC_PLATEAU_LO_HYST_C 3
+/* The plateau starts only under HI - FC_PLATEAU_ENTRY_C: a pause drops the
+ * temp ~10 C within a second or two, a game running at 67-70 C must not
+ * start it (it flipped on/off every second there). */
+#define FC_PLATEAU_ENTRY_C 4
 #define FC_PLATEAU_ARM_TICKS 3
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
 /* Plateau steering (see steer_hold). The ICC kicks the fan up when the

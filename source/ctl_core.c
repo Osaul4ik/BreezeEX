@@ -70,7 +70,11 @@ static int plateau_hold_update(plateau_hold *h, int temp_raw, int log_on) {
         if (temp_raw < FC_PLATEAU_LO_C - FC_PLATEAU_LO_HYST_C)
             h->armed = 0;
     }
-    int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0;
+    /* Starts only well under HI (a pause drops 10 C at once): a game that
+     * runs right at HI (67-70 C) flipped it on and off every second, and
+     * every resume moved the target. Once on, it holds up to HI. */
+    int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0 &&
+               (h->holding || temp_raw < FC_PLATEAU_HI_C - FC_PLATEAU_ENTRY_C);
     if (hold) {
         if (++h->held_n == FC_PLATEAU_LOG_TICKS)
             PLOG(log_on, "ctl: plateau on (temp %dC, resume target %d.%02dC)", temp_raw,
@@ -228,17 +232,18 @@ static void plateau_stage(ctl_state *cs, const ctl_input *in, tick *t) {
         plateau_hold_reset(&cs->ph);
     }
     /* The game resumed and the fast poll did not catch it: the remembered
-     * target goes back now. */
+     * target goes back now, never down (a drop kicks the fan up; from a
+     * target already over it the landing below steers down gently). */
     if (t->was_holding && t->temp_raw >= FC_PLATEAU_HI_C && cs->ph.target >= 0 &&
-        cs->target >= 0 && cs->target != cs->ph.target) {
+        cs->target >= 0 && cs->target < cs->ph.target) {
         cs->target = cs->ph.target;
         PLOG(cs->plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", t->temp_raw,
              cs->target / 256, (cs->target % 256) * 100 / 256);
     }
-    /* Ended at/over HI: the game resumed, the remembered target is in (here
-     * or by the fast poll). Hold it while the servo catches up. */
+    /* Ended at/over HI: the game resumed, the remembered target (or a higher
+     * one) is in, here or by the fast poll. Land on the curve from there. */
     if (t->was_holding && !t->plat_frozen && t->temp_raw >= FC_PLATEAU_HI_C &&
-        cs->ph.target >= 0 && cs->target == cs->ph.target)
+        cs->ph.target >= 0 && cs->target >= cs->ph.target)
         cs->resume_n = FC_PLATEAU_RESUME_TICKS;
     else if (t->plat_frozen)
         cs->resume_n = 0;
@@ -475,9 +480,15 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         /* the fan on the console minimum: the target is still in "no
          * action", walking it to the servo's temp changes nothing yet */
         int floor = in->cmin >= 0 && in->duty_pct <= in->cmin + 1;
-        int down = !lift                                                ? FC_PLATEAU_LAND_DOWN_C256
-                   : target > cs->plat_ts + (floor ? 0 : C256(1) / 2) ? FC_PLATEAU_SLEW_C256
-                                                                    : FC_PLATEAU_DOWN_C256;
+        int down;
+        if (!lift) /* the landing: the remembered target is trusted, but one
+                    * far over the servo's temp with the fan on the minimum
+                    * is stale (a game warming up slowly), walk it faster */
+            down = floor && target > cs->plat_ts + C256(1) ? FC_PLATEAU_SLEW_C256
+                                                            : FC_PLATEAU_LAND_DOWN_C256;
+        else
+            down = target > cs->plat_ts + (floor ? 0 : C256(1) / 2) ? FC_PLATEAU_SLEW_C256
+                                                                     : FC_PLATEAU_DOWN_C256;
         target = target - want > down ? target - down : want;
     }
     /* small moves are not written */
