@@ -40,8 +40,10 @@ static double gain(void) { return W->gain > 0 ? W->gain : 8.0; }
 static double floor_pct(void) { return W->floor_pct > 0 ? W->floor_pct : 23.0; }
 static double temp_now(void) { return W->temp(now, W->user); }
 
+static double tau_temp(void) { return W->tau_temp > 0 ? W->tau_temp : TAU_TEMP; }
+
 static void plant_step(double dt) {
-    tf += (temp_now() - tf) * dt / TAU_TEMP;
+    tf += (temp_now() + W->servo_off - tf) * dt / tau_temp();
     double over = tf - icc_target / 256.0;
     double ask = floor_pct() + (over > 0 ? gain() * over : 0);
     if (ask > 100)
@@ -224,7 +226,7 @@ void sim_run(sim_loop_fn loop, volatile sig_atomic_t *running, const sim_scen *s
     now = 0;
     stock_c256 = 91 * 256;
     icc_target = stock_c256;
-    tf = sc->temp(0, sc->user);
+    tf = sc->temp(0, sc->user) + sc->servo_off;
     duty0 = floor_pct();
     memset(fw_done, 0, sizeof fw_done);
     disabled_done = reenabled_done = 0;

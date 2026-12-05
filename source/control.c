@@ -171,7 +171,17 @@ void *fc_control_loop(void *arg) {
         app_unlock(st);
         cs.plat_log = cfg.plateau_log;
         fc_hist_record(temp_raw, s.duty_pct, hist_want);
-        if (++tick % 2 == 0)
+        /* Every other tick, but every tick while the plateau may start or
+         * holds: it steers from the servo's own temperature, which falls
+         * ~1.5 C a second when a game is paused, and a reading a tick old
+         * puts the target that much too high (the fan sat on the console
+         * minimum for the first 15 s of the plateau). */
+        ++tick;
+#if FC_PLATEAU_HOLD
+        if (tick % 2 == 0 || cs.ph.armed || cs.plat_fast)
+#else
+        if (tick % 2 == 0)
+#endif
             read_channels(st);
 
         /* Read the target back: the firmware replaces it when a game starts

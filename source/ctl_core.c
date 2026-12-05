@@ -133,6 +133,7 @@ void ctl_init(ctl_state *cs) {
     cs->duty_f = -1;
     cs->gain_x16 = FC_CTL_GAIN_DEF * 16;
     cs->gain_logged = cs->gain_x16;
+    cs->servo_last = -1;
 #if FC_PLATEAU_HOLD
     plateau_hold_reset(&cs->ph);
 #endif
@@ -148,11 +149,14 @@ void ctl_reset(ctl_state *cs) {
     cs->cooldown = 0;
     cs->duty_n = 0;
     cs->dip_hold = 0;
+    cs->servo_last = -1;
+    cs->servo_rise = 0;
 #if FC_PLATEAU_HOLD
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
     cs->plat_trim = 0;
+    cs->resume_n = 0;
 #endif
 }
 
@@ -171,6 +175,7 @@ void ctl_forget_plateau(ctl_state *cs) {
     cs->plat_fast = 0;
     cs->tgt_still = 0;
     cs->plat_trim = 0;
+    cs->resume_n = 0;
 #else
     (void)cs;
 #endif
@@ -228,6 +233,13 @@ static void plateau_stage(ctl_state *cs, const ctl_input *in, tick *t) {
         PLOG(cs->plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", t->temp_raw,
              cs->target / 256, (cs->target % 256) * 100 / 256);
     }
+    /* Ended at/over HI: the game resumed, the remembered target is in (here
+     * or by the fast poll). Hold it while the servo catches up. */
+    if (t->was_holding && !t->plat_frozen && t->temp_raw >= FC_PLATEAU_HI_C &&
+        cs->ph.target >= 0 && cs->target == cs->ph.target)
+        cs->resume_n = FC_PLATEAU_RESUME_TICKS;
+    else if (t->plat_frozen)
+        cs->resume_n = 0;
     cs->plat_fast = t->plat_frozen;
 #else
     (void)cs;
@@ -291,6 +303,25 @@ static void filter_duty(ctl_state *cs, const ctl_input *in, tick *t) {
     cs->prev_duty = t->duty_f;
     cs->stable_n = abs(t->trend) <= 1 ? cs->stable_n + 1 : 0;
     cs->duty_f = t->duty_f;
+}
+
+/* How fast the servo's own temperature climbs, from channel 0 (read every
+ * tick or every other one). */
+static void track_servo(ctl_state *cs, const ctl_input *in) {
+    int ts = in->c0.temp_c256;
+    if (ts < 0) {
+        cs->servo_last = -1;
+        cs->servo_rise = 0;
+        return;
+    }
+    if (cs->servo_last >= 0 && ts == cs->servo_last && in->tick - cs->servo_tick < 3)
+        return; /* not read again yet */
+    if (cs->servo_last >= 0 && in->tick > cs->servo_tick)
+        cs->servo_rise = (ts - cs->servo_last) / (in->tick - cs->servo_tick);
+    else
+        cs->servo_rise = 0;
+    cs->servo_last = ts;
+    cs->servo_tick = in->tick;
 }
 
 /* Learn the gain from channel 0 as read this tick (every other tick), only
@@ -437,6 +468,24 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     if (t->plat_frozen)
         return steer_plateau(cs, in, t);
 #endif
+#if FC_PLATEAU_HOLD
+    /* Just resumed: keep the remembered target until the servo's temp has
+     * climbed back (see FC_PLATEAU_RESUME_TICKS). */
+    if (cs->resume_n > 0) {
+        int held = FC_PLATEAU_RESUME_TICKS - cs->resume_n;
+        int settled = held >= FC_PLATEAU_RESUME_MIN_TICKS && in->c0.temp_c256 >= 0 &&
+                      cs->servo_rise <= FC_PLATEAU_RESUME_SETTLED_C256;
+        if (--cs->resume_n == 0 || settled) {
+            PLOG(cs->plat_log, "ctl: resume hold off after %d s (fan %d%%, want %d%%)", held + 1,
+                 duty_f, cs->desired);
+            cs->resume_n = 0;
+            cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
+        } else {
+            cs->tgt_still++;
+            return cs->target;
+        }
+    }
+#endif
     int new_target = cs->target;
     int err = cs->desired - duty_f;
     /* Small corrections are cheap now (a fraction of a degree), so the band is
@@ -451,7 +500,9 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     int rising = temp_raw >= temp_ema + FC_RISE_C;
     /* Downward moves (more fan) wait out the post-dip hold and the rise gate;
      * upward steps and the escape stay live so a surge is still cut. */
-    int hold_down = adje > 0 && (cs->dip_hold > 0 || (rising && new_target < C256(temp_raw)));
+    int servo_up = cs->servo_rise >= FC_SERVO_RISE_C256;
+    int hold_down = adje > 0 && (cs->dip_hold > 0 || servo_up ||
+                                 (rising && new_target < C256(temp_raw)));
     /* Park: any shortfall pulls a wound-up target back to just above the temp,
      * unless the temp is dipping or climbing fast. */
     int short_by = err >= FC_CTL_PARK_PCT ||
@@ -464,10 +515,16 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
      * a dip (raw below the EMA): skipping there would drag the target down
      * after the falling temp, and when the temp snaps back the target sits far
      * below it. */
-    int skip = ((adje > 0 && !hold_down) || park) && temp_raw >= temp_ema &&
-               new_target > C256(temp + 1);
+    /* "Just above the temp" is the servo's temp when it is known: the servo
+     * works from its own, which runs ~2 C over the CPU sensor, so temp + 1 is
+     * already 1 C into action there (after a resume it dragged the remembered
+     * target down and the fan overshot to 40 %). */
+    int noop = C256(temp + 1);
+    if (in->c0.temp_c256 >= 0 && in->c0.temp_c256 + C256(1) > noop)
+        noop = in->c0.temp_c256 + C256(1);
+    int skip = ((adje > 0 && !hold_down) || park) && temp_raw >= temp_ema && new_target > noop;
     if (skip)
-        new_target = C256(temp + 1);
+        new_target = noop;
 
     /* Where the model says the target should be for the curve's duty: the ICC
      * adds about `gain` % per C the temp is over the target, on top of the
@@ -537,6 +594,7 @@ int ctl_tick(ctl_state *cs, const ctl_input *in) {
     plateau_stage(cs, in, &t);
     pick_desired(cs, in, &t);
     filter_duty(cs, in, &t);
+    track_servo(cs, in);
     learn_gain(cs, in);
 
     if (t.temp_raw >= FC_SAFETY_TEMP_C) {

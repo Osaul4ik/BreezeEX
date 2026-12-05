@@ -30,9 +30,10 @@
  *   no duty reading                keep the target (stock when none).
  *   otherwise, with err = desired - duty (median):
  *     adje        err outside the +-2 % dead band, else 0.
- *     hold_down   more fan wanted, but a loading-screen dip just ended or the
- *                 temp is climbing fast under the target: the ICC is about
- *                 to answer on its own, so do not step down yet.
+ *     hold_down   more fan wanted, but a loading-screen dip just ended, the
+ *                 temp is climbing fast under the target, or the servo's
+ *                 own (lagging) temp is still climbing: the ICC is about to
+ *                 answer on its own, so do not step down yet.
  *     skip        more fan wanted (or a wound-up target to park) and the
  *                 target sits above the temp: moving it down changes
  *                 nothing, so jump to just above the temp.
@@ -50,6 +51,12 @@
  *                 coming back to, never go lower than the target that gives
  *                 the curve's duty at that temp.
  *     clamp       FC_TARGET_MIN_C .. max(FC_TARGET_MAX_C, stock).
+ *     resume      for a while after the plateau ends at/over its upper bound
+ *                 (the game resumed), the remembered target is kept as it
+ *                 is: the servo's own temp needs seconds to climb back, the
+ *                 fan sits on the console minimum meanwhile, and stepping on
+ *                 that reading overshoots once it has (see
+ *                 FC_PLATEAU_RESUME_TICKS).
  *   Last, at/over the plateau's upper bound the target is remembered for the
  *   resume (a settled one, see FC_PLATEAU_STABLE_TICKS). */
 
@@ -96,6 +103,9 @@ typedef struct ctl_state {
     int gain_logged;
     int stable_n; /* ticks the duty has held within 1 % */
     int plat_log; /* log the plateau (the config's plateau_log), set by control.c */
+    int servo_last;  /* channel 0's temp as last seen, 1/256 C, -1 none */
+    int servo_tick;  /* the tick it was seen */
+    int servo_rise;  /* how fast it climbed, 1/256 C per tick */
 #if FC_JUMP_GUARD
     jump_hist jh;
     int guard_on;
@@ -105,6 +115,7 @@ typedef struct ctl_state {
     int plat_fast;  /* the plateau fan holds: control.c polls the temp fast */
     int tgt_still;  /* ticks the target has stayed the same */
     int plat_trim;  /* plateau: correction of the model's target, 1/256 C */
+    int resume_n;   /* ticks left of the post-resume hold, 0 = none */
 #endif
 } ctl_state;
 

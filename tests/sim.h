@@ -27,6 +27,8 @@ typedef struct sim_scen {
     int plateau_log;
     double disable_at; /* config: curve switched off at this time; 0 = never */
     double reenable_at;
+    double tau_temp;   /* the servo's temperature filter, s; 0 = TAU_TEMP */
+    double servo_off;  /* the servo's temp runs this much over the CPU sensor, C */
 } sim_scen;
 
 typedef struct sim_write {

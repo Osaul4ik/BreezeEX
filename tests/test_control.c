@@ -120,6 +120,53 @@ static void t_pause_slide(void) {
     CHECK(peak <= curve_at(75) + 6, "peak %d%% after resume (curve %d%%)", peak, curve_at(75));
 }
 
+/* The pause as the console logged it (75 C at 35-40 %, pause: 64 C within a
+ * second, then sliding to 55 C over two minutes). The servo works from its
+ * own temperature, which runs ~2 C over the CPU sensor and trails it by
+ * seconds, and the ICC gain is high (the console learned 20-25 %/C). Before
+ * the fix the target was set from the raw temp (fan 35 % -> 60 %), the escape
+ * then parked it above the falling temp and the fan sat at the console
+ * minimum (23-25 %) the whole pause with 30 % wanted. */
+static trace console_pause = {{{0, 40}, {20, 75}, {PAUSE_AT, 75}, {PAUSE_AT + 1, 64},
+                               {PAUSE_AT + 130, 55}, {PAUSE_AT + 131, 75}, {360, 75}}, 7};
+
+static void t_console_pause(void) {
+    double resume = PAUSE_AT + 131;
+    sim_scen sc = {.name = "console", .t_end = 360, .temp = trace_temp, .user = &console_pause,
+                   .plateau = 1, .plateau_pct = 30, .plateau_log = 1, .gain = 20,
+                   .tau_temp = 6, .servo_off = 2};
+    /* SIM_GAIN / SIM_TAU / SIM_OFF try other servos */
+    if (getenv("SIM_GAIN"))
+        sc.gain = atof(getenv("SIM_GAIN"));
+    if (getenv("SIM_TAU"))
+        sc.tau_temp = atof(getenv("SIM_TAU"));
+    if (getenv("SIM_OFF"))
+        sc.servo_off = atof(getenv("SIM_OFF"));
+    sim_result *r = run(&sc);
+    double before = sim_duty_mean(r, PAUSE_AT - 20, PAUSE_AT);
+    int spike = sim_duty_max(r, PAUSE_AT, PAUSE_AT + 30);
+    double held = sim_duty_mean(r, PAUSE_AT + 25, resume - 1);
+    int lo = 100;
+    for (int i = 0; i < r->ns; i++)
+        if (r->s[i].t >= PAUSE_AT + 25 && r->s[i].t < resume - 1 && r->s[i].duty < lo)
+            lo = r->s[i].duty;
+    int peak = sim_duty_max(r, resume, resume + 40);
+    printf("    before %.1f%%, spike %d%%, held %.1f%% (min %d%%), resume peak %d%%\n", before,
+           spike, held, lo, peak);
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > PAUSE_AT - 5 && r->s[i].t < resume + 40)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(sim_log_has(r, "plateau on"), "plateau never engaged");
+    CHECK(spike <= before + 4, "fan rose to %d%% on the pause (was %.1f%%)", spike, before);
+    CHECK(fabs(held - 30) <= 2.5, "held %.1f%% vs plateau fan 30%%", held);
+    CHECK(lo >= 26, "fan fell to %d%% on the plateau", lo);
+    CHECK(peak <= curve_at(75) + 6, "peak %d%% after resume (curve %d%%)", peak, curve_at(75));
+}
+
 /* The resume is caught by the fast poll: the remembered target is back in
  * the fan within 0.15 s of the temperature crossing HI. */
 static void t_fast_poll(void) {
@@ -216,6 +263,7 @@ static const test tests[] = {
     {"steady load follows the curve", t_steady},
     {"pause and resume: no fan spike", t_pause_resume_spike},
     {"pause with a sliding temp: plateau fan held", t_pause_slide},
+    {"console pause: lagging servo, high gain", t_console_pause},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},

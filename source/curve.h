@@ -81,7 +81,8 @@
  * (everything else stays at once a second) so the resume is seen within a
  * quarter of a second, before the ICC answers the jump with a fan spike.
  * It lets go when the temp is back at/over HI or falls under
- * LO - FC_PLATEAU_LO_HYST_C: a pause settles right around LO, and an exit
+ * LO - FC_PLATEAU_LO_HYST_C (a pause drops to ~64 C at once and slides to
+ * ~56 C over two minutes, so 60 C ended every longer pause): an exit
  * exactly at LO would flap there. After the bottom exit it only arms again
  * from above. Reaching the band from below (50 -> 60 -> 70) never holds.
  * Switched on/off, the fan % and the logging are config settings (web panel,
@@ -98,7 +99,7 @@
 #define FC_PLATEAU_FAST_HZ 10 /* temperature reads per second while holding */
 #endif
 #define FC_PLATEAU_HI_C 70
-#define FC_PLATEAU_LO_C 60
+#define FC_PLATEAU_LO_C 55
 #define FC_PLATEAU_LO_HYST_C 3
 #define FC_PLATEAU_ARM_TICKS 3
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
@@ -120,6 +121,15 @@
 #ifndef FC_PLATEAU_STABLE_TICKS
 #define FC_PLATEAU_STABLE_TICKS 5
 #endif
+/* After a resume the remembered target is held this many ticks at most,
+ * with no steps: it gave the curve's fan at this temp before the pause, and
+ * the fan reading only means something again once the servo's own (lagging)
+ * temp has climbed back. The hold ends early once that temp has stopped
+ * climbing (FC_PLATEAU_RESUME_SETTLED_C256 per tick or less) for a few
+ * ticks. */
+#define FC_PLATEAU_RESUME_TICKS 30
+#define FC_PLATEAU_RESUME_MIN_TICKS 5
+#define FC_PLATEAU_RESUME_SETTLED_C256 13 /* 0.05 C */
 /* The console resetting the fan target (a game starting or closing, seen as
  * a real firmware reset, not another tool) ends the plateau: the remembered
  * target belonged to the session before it. 0 = keep it, as before. */
@@ -133,6 +143,12 @@
 #define FC_DIP_HOLD_TICKS 10
 /* Raw temp this far over the EMA counts as a fast rise (rise gate). */
 #define FC_RISE_C 3
+/* The servo works from its own filtered temperature, which trails the
+ * sensor by seconds: after a resume (or any jump) it is still climbing while
+ * the fan sits on the console's minimum, and a step down then lands on top of
+ * the ICC catching up (fan 23 % -> 44 % with the curve at 32 %). While it
+ * climbs this fast (1/256 C per tick, 0.5 C/s) the loop asks for no more fan. */
+#define FC_SERVO_RISE_C256 128
 
 /* Web panel write token: hex chars, without the terminator. */
 #define FC_TOKEN_LEN 32
