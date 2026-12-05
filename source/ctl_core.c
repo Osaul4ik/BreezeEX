@@ -155,7 +155,8 @@ void ctl_reset(ctl_state *cs) {
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
-    cs->plat_trim = 0;
+    cs->plat_ts = -1;
+    cs->plat_off = 0;
     cs->resume_n = 0;
 #endif
 }
@@ -174,7 +175,8 @@ void ctl_forget_plateau(ctl_state *cs) {
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
-    cs->plat_trim = 0;
+    cs->plat_ts = -1;
+    cs->plat_off = 0;
     cs->resume_n = 0;
 #else
     (void)cs;
@@ -394,58 +396,69 @@ static int clamp_target(int target) {
  * over every rule of steer_closed_loop (escape, skip, park, hold-down, jump
  * guard), which are all tuned for a temperature that moves slowly.
  *
- * A pause is not that: the temp falls ~10 C at once and then keeps sliding a
- * few more degrees, while the servo works from its own filtered temperature
- * that trails by seconds. Stepping the target from the raw or the smoothed
- * temp therefore failed both ways: a target set under the raw temp was far
- * under the servo's (fan 38 % -> 50-60 %), and the escape that answered it
- * put the target above the falling temp, where the servo idles on the
- * console's minimum and the fan sat at 23 % with 30 % wanted.
+ * What the console showed: the ICC answers a target moved DOWN fast with a
+ * fan kick that dies away slowly (target 75.6 -> 60 C in 3 s with the
+ * servo's temp right on it: fan 42 % -> 69 %, and a target chasing the noisy
+ * servo temp +-2.5 C every second kept it at 40-55 % with 28 % wanted). A
+ * target over the servo's temp lets the fan fall to the console minimum,
+ * and in a pause that temp keeps sliding down for minutes.
  *
- * So no steps: the target is placed, every tick, where the model gives the
- * plateau fan from the servo's own temperature (the ICC adds `gain` % per C
- * its temp is over the target, on top of the console's minimum), which holds
- * the fan where it was when the pause starts and follows the temperature
- * down. Only the model's error (the gain) is trimmed, by slow steps on the
- * settled duty. */
+ * So the target follows the servo's temp, smoothed, at an offset under it
+ * (plat_off) that a slow integrator on the settled fan finds; it only comes
+ * down gently (FC_PLATEAU_DOWN_C256 a tick, and FC_PLATEAU_SLEW_C256 while
+ * the game's target is still far over that temp), and goes up at once. The
+ * fan well over the plateau fan puts it over the servo's temp at once. */
 static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
-    const int cmin = in->cmin;
     const int duty_f = t->duty_f;
-    /* the servo's temp; the demand temp (it falls slowly too) without it */
-    int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp);
-
-    if (!t->was_holding) {
-        cs->plat_trim = 0;
-        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+    int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw);
+    if (!t->was_holding || cs->plat_ts < 0) {
+        cs->plat_ts = ts;
+        cs->plat_off = 0;
+        cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
-             in->plat_pct, duty_f, t->temp_raw, ts / 256, cmin);
+             in->plat_pct, duty_f, t->temp_raw, ts / 256, in->cmin);
+    } else if (abs(ts - cs->plat_ts) > C256(FC_PLATEAU_TS_SNAP_C)) {
+        cs->plat_ts = ts; /* a real move (the pause's fall), not noise */
+    } else {
+        cs->plat_ts += (ts - cs->plat_ts) / 4;
     }
 
-    /* trim: the fan settled away from the plateau fan */
     int err = in->plat_pct - duty_f;
-    if (cs->cooldown > 0) {
+    if (err < -FC_PLATEAU_LIFT_PCT) {
+        /* well over: over the servo's temp, now */
+        if (cs->plat_off > -C256(1) / 2)
+            cs->plat_off = -C256(1) / 2;
+        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+    } else if (cs->cooldown > 0) {
         cs->cooldown--;
-    } else if (cmin >= 0 && in->plat_pct > cmin && cs->stable_n >= 2 &&
-               (err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT)) {
-        int step = abs(err) * 128 * 16 / cs->gain_x16;
+    } else if ((err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT) &&
+               (cs->stable_n >= 2 || duty_f <= in->cmin + 1) &&
+               /* the target is where the offset puts it: still walking
+                * down there, a bigger offset only winds up */
+               cs->target <= cs->plat_ts - cs->plat_off + C256(1) / 8) {
+        int step = abs(err) * 256 / FC_PLATEAU_STEP_PCT_PER_C;
         if (step < FC_CTL_FINE_MIN)
             step = FC_CTL_FINE_MIN;
-        if (step > FC_CTL_FINE_MAX)
-            step = FC_CTL_FINE_MAX;
-        cs->plat_trim += err > 0 ? -step : step;
-        if (cs->plat_trim > C256(FC_PLATEAU_TRIM_MAX_C))
-            cs->plat_trim = C256(FC_PLATEAU_TRIM_MAX_C);
-        if (cs->plat_trim < -C256(FC_PLATEAU_TRIM_MAX_C))
-            cs->plat_trim = -C256(FC_PLATEAU_TRIM_MAX_C);
-        cs->cooldown = FC_CTL_COOLDOWN_TICKS;
+        if (step > FC_PLATEAU_STEP_MAX_C256)
+            step = FC_PLATEAU_STEP_MAX_C256;
+        cs->plat_off += err > 0 ? step : -step;
+        if (cs->plat_off > C256(FC_PLATEAU_OFF_MAX_C))
+            cs->plat_off = C256(FC_PLATEAU_OFF_MAX_C);
+        if (cs->plat_off < -C256(FC_PLATEAU_OFF_MAX_C))
+            cs->plat_off = -C256(FC_PLATEAU_OFF_MAX_C);
+        cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
     }
 
-    /* the model: just above the servo's temp is "no action" */
-    int target = ts + C256(1);
-    if (cmin >= 0 && in->plat_pct > cmin)
-        target = ts - (in->plat_pct - cmin) * 256 * 16 / cs->gain_x16 + cs->plat_trim;
-    /* rewritten only when it has moved; on entry always */
-    if (t->was_holding && cs->target >= 0 && abs(target - cs->target) < FC_PLATEAU_TRACK_C256)
+    int want = cs->plat_ts - cs->plat_off;
+    int target = cs->target;
+    if (want >= target) {
+        target = want; /* up: never kicks the fan up */
+    } else {
+        int down = target > cs->plat_ts + C256(1) / 2 ? FC_PLATEAU_SLEW_C256 : FC_PLATEAU_DOWN_C256;
+        target = target - want > down ? target - down : want;
+    }
+    /* small moves are not written: each write of a lower target is a kick */
+    if (abs(target - cs->target) < FC_CTL_FINE_MIN)
         target = cs->target;
     target = clamp_target(target);
     cs->tgt_still = target == cs->target ? cs->tgt_still + 1 : 0;

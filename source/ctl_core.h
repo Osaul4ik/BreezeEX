@@ -44,9 +44,9 @@
  *     step        else, a proportional step (half of what err needs at the
  *                 learned gain), unless the duty is already moving our way.
  *     plateau     while the plateau holds, none of the rules above run:
- *                 steer_plateau() puts the target, every tick, where the
- *                 servo's OWN (filtered, lagging) temperature gives the
- *                 plateau fan, and trims only the model's error.
+ *                 steer_plateau() steers to the plateau fan, lowering the
+ *                 target only gently (the ICC kicks the fan up when it
+ *                 drops fast) and lifting it at once when the fan is over.
  *     jump guard  while the temp is well under the one the console keeps
  *                 coming back to, never go lower than the target that gives
  *                 the curve's duty at that temp.
@@ -114,7 +114,8 @@ typedef struct ctl_state {
     plateau_hold ph;
     int plat_fast;  /* the plateau fan holds: control.c polls the temp fast */
     int tgt_still;  /* ticks the target has stayed the same */
-    int plat_trim;  /* plateau: correction of the model's target, 1/256 C */
+    int plat_ts;    /* plateau: the servo's temp, smoothed, 1/256 C, -1 none */
+    int plat_off;   /* plateau: the target's offset under it, 1/256 C */
     int resume_n;   /* ticks left of the post-resume hold, 0 = none */
 #endif
 } ctl_state;

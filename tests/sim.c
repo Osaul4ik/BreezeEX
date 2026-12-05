@@ -38,14 +38,39 @@ int g_lock_fd = -1;
 
 static double gain(void) { return W->gain > 0 ? W->gain : 8.0; }
 static double floor_pct(void) { return W->floor_pct > 0 ? W->floor_pct : 23.0; }
-static double temp_now(void) { return W->temp(now, W->user); }
+static double s_noise, s_noise_t;
+static unsigned s_rng = 12345;
+static double temp_now(void) {
+    if (W->noise > 0 && now - s_noise_t >= 0.7) {
+        s_noise_t = now;
+        s_rng = s_rng * 1103515245u + 12345u;
+        s_noise = ((double)((s_rng >> 8) % 2001) / 1000.0 - 1.0) * W->noise;
+    }
+    return W->temp(now, W->user) + (W->noise > 0 ? s_noise : 0);
+}
 
 static double tau_temp(void) { return W->tau_temp > 0 ? W->tau_temp : TAU_TEMP; }
+
+static double s_int, s_dfilt, s_eprev;
 
 static void plant_step(double dt) {
     tf += (temp_now() + W->servo_off - tf) * dt / tau_temp();
     double over = tf - icc_target / 256.0;
     double ask = floor_pct() + (over > 0 ? gain() * over : 0);
+    if (W->ki > 0 || W->kd > 0) {
+        /* PID: P on the error both ways, integral kept >= 0, derivative of
+         * the error (setpoint kick) through a 3 s filter */
+        s_int += W->ki * over * dt;
+        if (s_int < 0)
+            s_int = 0;
+        if (s_int > 77)
+            s_int = 77;
+        s_dfilt += ((over - s_eprev) / dt - s_dfilt) * dt / 3.0;
+        s_eprev = over;
+        ask = floor_pct() + gain() * over + s_int + W->kd * s_dfilt;
+        if (ask < floor_pct())
+            ask = floor_pct();
+    }
     if (ask > 100)
         ask = 100;
     duty0 += (ask - duty0) * dt / TAU_DUTY;
@@ -227,6 +252,10 @@ void sim_run(sim_loop_fn loop, volatile sig_atomic_t *running, const sim_scen *s
     stock_c256 = 91 * 256;
     icc_target = stock_c256;
     tf = sc->temp(0, sc->user) + sc->servo_off;
+    s_int = s_dfilt = 0;
+    s_noise = s_noise_t = 0;
+    s_rng = 12345;
+    s_eprev = tf - stock_c256 / 256.0;
     duty0 = floor_pct();
     memset(fw_done, 0, sizeof fw_done);
     disabled_done = reenabled_done = 0;

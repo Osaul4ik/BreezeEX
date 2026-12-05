@@ -29,6 +29,12 @@ typedef struct sim_scen {
     double reenable_at;
     double tau_temp;   /* the servo's temperature filter, s; 0 = TAU_TEMP */
     double servo_off;  /* the servo's temp runs this much over the CPU sensor, C */
+    /* PID servo (0 = the plain proportional one): integral, % per s per C,
+     * and a derivative on the error, % per C/s, so a target moved down
+     * fast kicks the fan up (seen on the console: 75 -> 60 C in 3 s, fan
+     * 42 % -> 69 %, then a slow decay). */
+    double ki, kd;
+    double noise;      /* +- C of sensor noise, a new value every 0.7 s */
 } sim_scen;
 
 typedef struct sim_write {

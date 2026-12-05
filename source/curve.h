@@ -103,15 +103,24 @@
 #define FC_PLATEAU_LO_HYST_C 3
 #define FC_PLATEAU_ARM_TICKS 3
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
-/* While the plateau holds, the target is put where the servo's own filtered
- * temperature gives the plateau fan (not where the raw temp does: the
- * servo's temp trails a pause by seconds, and a target set from the raw one
- * is far under it, the fan spikes to 50-60 %), and it follows that
- * temperature down as it slides. The target is only rewritten when it moves
- * this much (1/256 C, ~0.1 C is ~1.5 % of fan at the ICC gain). */
-#define FC_PLATEAU_TRACK_C256 26
-/* Largest correction of the model's target the plateau trim may add (C). */
-#define FC_PLATEAU_TRIM_MAX_C 3
+/* Plateau steering (see steer_plateau). The ICC kicks the fan up when the
+ * target drops fast (5 C/s: +30-45 %), so the target comes down at most
+ * FC_PLATEAU_DOWN_C256 a tick (0.15 C, faster than a pause slides), or
+ * FC_PLATEAU_SLEW_C256 (1 C) while it is still far over the servo's temp.
+ * Its offset under that temp moves in steps on the settled fan: the error
+ * over FC_PLATEAU_STEP_PCT_PER_C (% per C; 5 % short is 0.25 C), at most
+ * FC_PLATEAU_STEP_MAX_C256 (0.3 C), within +-FC_PLATEAU_OFF_MAX_C. The fan
+ * more than FC_PLATEAU_LIFT_PCT over the plateau fan puts the target over
+ * the servo's temp at once. */
+#define FC_PLATEAU_SLEW_C256 256
+#define FC_PLATEAU_DOWN_C256 38
+#define FC_PLATEAU_STEP_PCT_PER_C 20
+#define FC_PLATEAU_STEP_MAX_C256 77
+#define FC_PLATEAU_OFF_MAX_C 4
+/* The servo's temp is smoothed against noise, but a move this big (C) is
+ * taken at once: the fall at the start of a pause. */
+#define FC_PLATEAU_TS_SNAP_C 2
+#define FC_PLATEAU_LIFT_PCT 6
 /* The target remembered for the resume is one that has stayed put for this
  * many ticks, not the last one written: a one-tick escape or a step in
  * progress when the game is paused is not where the fan was settled. The
