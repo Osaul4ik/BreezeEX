@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**Fan on the plateau and after it**
+- **A warming game no longer drops the fan first.** The plateau fan is now a floor: while the plateau holds, the fan follows the larger of it and the curve at the current temp. Before, a temp climbing under 70 C moved the target up after the servo's temp at once, the fan fell to the console minimum, and only came back when the servo passed the target.
+- **A noisy servo temp no longer parks the fan on the minimum.** The target used to jump up with every spike and come down slowly, so it sat on the upper swings (23% for half a minute with 28% wanted). The servo's temp is smoothed both ways now, a fall is taken at once only when it shows twice in a row, and the target is raised at most 0.3 C a tick and never while the fan is short.
+- **The plateau starts at the right offset.** The target goes under the servo's temp by what the learned ICC gain needs for the wanted duty, and the steps only correct the rest (they used to start from "no action" and walk down for ~10 s). Steps wait while the fan is already answering.
+- **No more minimum fan after the plateau.** When more fan is wanted and the target sits over the temp, the first step is taken at once instead of parking the target just above the temp and waiting out several cooldowns. The dip and servo-rise holds apply only while the target is at/under the servo's temp, where the ICC can actually answer.
+
 ## 1.9.1
 
 **Breeze is a Media app now**

@@ -19,6 +19,7 @@ typedef struct tick {
     int temp; /* the demand temp: the larger of raw and smoothed */
     int duty_f;
     int trend;
+    int raw_trend; /* the unfiltered duty against the reading before it */
     int plat_frozen; /* the plateau fan is in charge this tick */
     int was_holding; /* it was last tick */
 } tick;
@@ -157,6 +158,7 @@ void ctl_reset(ctl_state *cs) {
     cs->tgt_still = 0;
     cs->plat_ts = -1;
     cs->plat_off = 0;
+    cs->plat_dn = 0;
     cs->resume_n = 0;
 #endif
 }
@@ -177,6 +179,7 @@ void ctl_forget_plateau(ctl_state *cs) {
     cs->tgt_still = 0;
     cs->plat_ts = -1;
     cs->plat_off = 0;
+    cs->plat_dn = 0;
     cs->resume_n = 0;
 #else
     (void)cs;
@@ -282,10 +285,13 @@ static void pick_desired(ctl_state *cs, const ctl_input *in, const tick *t) {
         cs->pending_n = 0;
     }
 #if FC_PLATEAU_HOLD
-    /* On the plateau the duty to reach is the plateau fan, at once, not the
-     * curve. */
+    /* On the plateau the plateau fan is the floor, at once: the curve at the
+     * raw temp (the demand temp still holds the game's, a few seconds on)
+     * only takes over where it is higher, so a game warming up again under
+     * HI raises the fan instead of leaving it on the plateau fan. */
     if (t->plat_frozen) {
-        cs->desired = in->plat_pct;
+        int curve_p = fc_evaluate(in->cfg, t->temp_raw);
+        cs->desired = curve_p > in->plat_pct ? curve_p : in->plat_pct;
         cs->pending = -1;
         cs->pending_n = 0;
     }
@@ -300,6 +306,8 @@ static void filter_duty(ctl_state *cs, const ctl_input *in, tick *t) {
         cs->duty_hist[cs->duty_n % 7] = in->duty_pct;
         cs->duty_n++;
         t->duty_f = median_duty(cs->duty_hist, cs->duty_n < 7 ? cs->duty_n : 7);
+        if (cs->duty_n >= 2)
+            t->raw_trend = in->duty_pct - cs->duty_hist[(cs->duty_n - 2) % 7];
     }
     t->trend = (cs->prev_duty >= 0) ? t->duty_f - cs->prev_duty : 0;
     cs->prev_duty = t->duty_f;
@@ -410,32 +418,61 @@ static int clamp_target(int target) {
  * fan well over the plateau fan puts it over the servo's temp at once. */
 static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
     const int duty_f = t->duty_f;
+    const int desired = cs->desired; /* the plateau fan, or the curve over it */
     int ts = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw);
     if (!t->was_holding || cs->plat_ts < 0) {
         cs->plat_ts = ts;
         cs->plat_off = 0;
+        cs->plat_dn = 0;
         cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
-             in->plat_pct, duty_f, t->temp_raw, ts / 256, in->cmin);
-    } else if (abs(ts - cs->plat_ts) > C256(FC_PLATEAU_TS_SNAP_C)) {
-        cs->plat_ts = ts; /* a real move (the pause's fall), not noise */
+             desired, duty_f, t->temp_raw, ts / 256, in->cmin);
     } else {
-        cs->plat_ts += (ts - cs->plat_ts) / 4;
+        /* Smoothed both ways, so a noisy reading moves it a quarter of the
+         * way, up or down. Only a fall that keeps showing (the pause's
+         * slide) is taken at once: the target must not trail it. */
+        if (ts < cs->plat_ts - C256(FC_PLATEAU_TS_SNAP_C)) {
+            if (++cs->plat_dn >= FC_PLATEAU_FALL_TICKS)
+                cs->plat_ts = ts;
+            else
+                cs->plat_ts += (ts - cs->plat_ts) / 4;
+        } else {
+            cs->plat_dn = 0;
+            cs->plat_ts += (ts - cs->plat_ts) / 4;
+        }
     }
 
-    int err = in->plat_pct - duty_f;
+    /* Where the model puts the target under the servo's temp for this duty:
+     * the ICC adds `gain` % per C over its target on top of the console's
+     * minimum. The steps below correct what the model gets wrong. */
+    int ff = 0;
+    if (in->cmin >= 0 && desired > in->cmin) {
+        ff = (desired - in->cmin) * 256 * 16 / cs->gain_x16;
+        if (ff > C256(FC_PLATEAU_FF_MAX_C))
+            ff = C256(FC_PLATEAU_FF_MAX_C);
+    }
+
+    int err = desired - duty_f;
+    /* The median lags the fan by a few ticks. A step taken on it while the
+     * fan is already on its way, or has already crossed the duty, only winds
+     * the offset up: the target then ran 2 C past where it was needed. */
+    int raw_err = desired - in->duty_pct;
+    int answering = (err > 0 && (t->raw_trend >= 1 || raw_err <= 0)) ||
+                    (err < 0 && (t->raw_trend <= -1 || raw_err >= 0));
+    int lifted = 0;
     if (err < -FC_PLATEAU_LIFT_PCT) {
         /* well over: over the servo's temp, now */
+        lifted = 1;
         if (cs->plat_off > -C256(1) / 2)
             cs->plat_off = -C256(1) / 2;
         cs->cooldown = FC_CTL_COOLDOWN_TICKS;
     } else if (cs->cooldown > 0) {
         cs->cooldown--;
-    } else if ((err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT) &&
+    } else if ((err > FC_CTL_DEADBAND_UP_PCT || err < -FC_CTL_DEADBAND_PCT) && !answering &&
                (cs->stable_n >= 2 || duty_f <= in->cmin + 1) &&
                /* the target is where the offset puts it: still walking
                 * down there, a bigger offset only winds up */
-               cs->target <= cs->plat_ts - cs->plat_off + C256(1) / 8) {
+               cs->target <= cs->plat_ts - ff - cs->plat_off + C256(1) / 8) {
         int step = abs(err) * 256 / FC_PLATEAU_STEP_PCT_PER_C;
         if (step < FC_CTL_FINE_MIN)
             step = FC_CTL_FINE_MIN;
@@ -449,10 +486,20 @@ static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
         cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
     }
 
-    int want = cs->plat_ts - cs->plat_off;
+    int want = cs->plat_ts - ff - cs->plat_off;
+    if (lifted && want < cs->plat_ts + C256(1) / 2)
+        want = cs->plat_ts + C256(1) / 2;
     int target = cs->target;
     if (want >= target) {
-        target = want; /* up: never kicks the fan up */
+        /* Up lets the fan fall, so: at once only when it is far over; never
+         * while it is short (the temp is climbing, the servo's own rise
+         * brings the fan up, and a target that runs after it takes that
+         * away); else a little a tick, so the noise of the servo's temp
+         * does not walk it up. */
+        if (lifted)
+            target = want;
+        else if (err <= FC_CTL_DEADBAND_UP_PCT)
+            target = want - target > FC_PLATEAU_UP_C256 ? target + FC_PLATEAU_UP_C256 : want;
     } else {
         int down = target > cs->plat_ts + C256(1) / 2 ? FC_PLATEAU_SLEW_C256 : FC_PLATEAU_DOWN_C256;
         target = target - want > down ? target - down : want;
@@ -514,7 +561,14 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     /* Downward moves (more fan) wait out the post-dip hold and the rise gate;
      * upward steps and the escape stay live so a surge is still cut. */
     int servo_up = cs->servo_rise >= FC_SERVO_RISE_C256;
-    int hold_down = adje > 0 && (cs->dip_hold > 0 || servo_up ||
+    /* The ICC answers on its own only while the target is at/under the
+     * servo's temp (or about to be: the servo climbing). Over it nothing
+     * answers, and waiting leaves the fan on the console minimum with the
+     * curve wanting more. */
+    int servo_ref = in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(temp_raw);
+    int icc_acting = new_target <= servo_ref + C256(1);
+    int hold_down = adje > 0 && ((cs->dip_hold > 0 && icc_acting) ||
+                                 (servo_up && new_target <= servo_ref + C256(2)) ||
                                  (rising && new_target < C256(temp_raw)));
     /* Park: any shortfall pulls a wound-up target back to just above the temp,
      * unless the temp is dipping or climbing fast. */
@@ -536,8 +590,11 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     if (in->c0.temp_c256 >= 0 && in->c0.temp_c256 + C256(1) > noop)
         noop = in->c0.temp_c256 + C256(1);
     int skip = ((adje > 0 && !hold_down) || park) && temp_raw >= temp_ema && new_target > noop;
-    if (skip)
+    int landed = 0;
+    if (skip) {
         new_target = noop;
+        landed = adje > 0;
+    }
 
     /* Where the model says the target should be for the curve's duty: the ICC
      * adds about `gain` % per C the temp is over the target, on top of the
@@ -555,6 +612,19 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
      * below that point: once it is there, the rest is the model's error, and
      * the steps below (which learn from it) correct it. Otherwise a small
      * residual re-fires the escape every tick and the steps never run. */
+    /* More fan wanted and the target only just brought down to the temp:
+     * stepping from there takes several cooldowns before the ICC acts at
+     * all (the fan sat on the minimum for seconds with 8 % wanted). Take
+     * the first step now: half of the way to where the model puts the
+     * wanted duty (what a step does), at most FC_CTL_FINE_MAX under the
+     * temp, and let the steps correct the rest. */
+    if (landed && ff_target < new_target) {
+        int drop = (new_target - ff_target) / 2;
+        if (drop > FC_CTL_FINE_MAX)
+            drop = FC_CTL_FINE_MAX;
+        new_target -= drop;
+        cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
+    }
     int escape = cs->desired - in->duty_pct < -FC_CTL_ESCAPE_PCT &&
                  new_target <= C256(temp) && new_target < ff_target;
     if (escape) {

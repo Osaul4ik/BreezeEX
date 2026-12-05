@@ -15,8 +15,9 @@
  *                   dip hold.
  *   plateau_stage   game-pause plateau: arm / hold / release (curve.h).
  *   pick_desired    the duty to reach: the curve at the demand temp, up at
- *                   once, down only after 3 lower readings; the plateau fan
- *                   instead of the curve while the plateau holds.
+ *                   once, down only after 3 lower readings; while the plateau
+ *                   holds, the larger of the plateau fan and the curve at
+ *                   the raw temp.
  *   filter_duty     median of the last 7 duty readings, its trend, how long
  *                   it has been settled.
  *   learn_gain      the ICC gain (% duty per C over the target) from channel
@@ -33,10 +34,16 @@
  *     hold_down   more fan wanted, but a loading-screen dip just ended, the
  *                 temp is climbing fast under the target, or the servo's
  *                 own (lagging) temp is still climbing: the ICC is about to
- *                 answer on its own, so do not step down yet.
+ *                 answer on its own, so do not step down yet. Only while the
+ *                 target is at/under that temp: over it the ICC answers
+ *                 nothing, and waiting leaves the fan on the console
+ *                 minimum.
  *     skip        more fan wanted (or a wound-up target to park) and the
  *                 target sits above the temp: moving it down changes
- *                 nothing, so jump to just above the temp.
+ *                 nothing, so jump to just above the temp; for more fan,
+ *                 take the first step at once too (half of the way to
+ *                 where the model puts the wanted duty), or the ICC would
+ *                 not act for several cooldowns.
  *     escape      fan more than 4 % over the curve with the target at/under
  *                 the temp: jump to where the model puts the curve's duty,
  *                 ignoring the cooldown.
@@ -44,9 +51,11 @@
  *     step        else, a proportional step (half of what err needs at the
  *                 learned gain), unless the duty is already moving our way.
  *     plateau     while the plateau holds, none of the rules above run:
- *                 steer_plateau() steers to the plateau fan, lowering the
+ *                 steer_plateau() steers to the plateau duty, lowering the
  *                 target only gently (the ICC kicks the fan up when it
- *                 drops fast) and lifting it at once when the fan is over.
+ *                 drops fast), raising it gently too and never while the
+ *                 fan is short, and lifting it at once when the fan is far
+ *                 over.
  *     jump guard  while the temp is well under the one the console keeps
  *                 coming back to, never go lower than the target that gives
  *                 the curve's duty at that temp.
@@ -115,7 +124,8 @@ typedef struct ctl_state {
     int plat_fast;  /* the plateau fan holds: control.c polls the temp fast */
     int tgt_still;  /* ticks the target has stayed the same */
     int plat_ts;    /* plateau: the servo's temp, smoothed, 1/256 C, -1 none */
-    int plat_off;   /* plateau: the target's offset under it, 1/256 C */
+    int plat_off;   /* plateau: the target's offset under it, beyond the model's, 1/256 C */
+    int plat_dn;    /* plateau: readings in a row far under the smoothed servo temp */
     int resume_n;   /* ticks left of the post-resume hold, 0 = none */
 #endif
 } ctl_state;

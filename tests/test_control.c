@@ -49,9 +49,13 @@ static sim_result *run(const sim_scen *sc) {
     return &r;
 }
 
+static int g_user_curve; /* the test runs on the console curve */
+
 static int curve_at(int temp_c) {
     curve_config c;
     fc_defaults(&c);
+    if (g_user_curve)
+        sim_user_curve(&c);
     return fc_evaluate(&c, temp_c);
 }
 
@@ -314,6 +318,94 @@ static void t_loading_dip(void) {
     CHECK(peak <= want + 8, "fan peaked at %d%% after the dip (curve %d%%)", peak, want);
 }
 
+
+/* The plateau with a temp that climbs back (the game warms up again, still
+ * under HI): the fan must go up with it. Before, the target followed the
+ * servo's temp up at once, the fan fell to the console minimum first and
+ * came back only when the servo passed the target. */
+static void t_plateau_rising(void) {
+    g_user_curve = 1;
+    trace tr = {{{0, 40}, {20, 75}, {PAUSE_AT, 75}, {PAUSE_AT + 1, 62}, {PAUSE_AT + 60, 60},
+                 {PAUSE_AT + 62, 60}, {PAUSE_AT + 75, 69}, {PAUSE_AT + 110, 69}, {PAUSE_AT + 111, 62},
+                 {PAUSE_AT + 150, 62}}, 10};
+    sim_scen sc = {.name = "rising", .user_curve = 1, .t_end = PAUSE_AT + 150, .temp = trace_temp, .user = &tr,
+                   .plateau = 1, .plateau_pct = 28, .plateau_log = 1, .gain = 5.6, .ki = 0.3,
+                   .kd = 8, .tau_temp = 1, .servo_off = 0.5};
+    sim_result *r = run(&sc);
+    double t0 = PAUSE_AT + 62, t1 = PAUSE_AT + 110;
+    int lo = 100;
+    for (int i = 0; i < r->ns; i++)
+        if (r->s[i].t >= t0 && r->s[i].t < t1 && r->s[i].duty < lo)
+            lo = r->s[i].duty;
+    double late = sim_duty_mean(r, PAUSE_AT + 85, t1);
+    printf("    min %d%% while warming (plateau fan 28%%), mean %.1f%% at 69 C (curve %d%%)\n", lo,
+           late, curve_at(69));
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > t0 - 3 && r->s[i].t < t1 + 10)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(lo >= 26, "fan fell to %d%% while the temp climbed", lo);
+    CHECK(late >= curve_at(69) - 4, "fan %.1f%% at 69 C, curve %d%%", late, curve_at(69));
+}
+
+/* The plateau with a noisy servo temp (+-3 C): the target must not sit on
+ * the upper swings. Before, it jumped up with every spike and came down
+ * slowly, and the fan sat on the console minimum for half a minute. */
+static void t_plateau_noisy(void) {
+    g_user_curve = 1;
+    trace tr = {{{0, 40}, {20, 75}, {PAUSE_AT, 75}, {PAUSE_AT + 1, 62}, {PAUSE_AT + 100, 60},
+                 {PAUSE_AT + 101, 75}, {340, 75}}, 7};
+    sim_scen sc = {.name = "noisy", .user_curve = 1, .t_end = 340, .temp = trace_temp, .user = &tr, .plateau = 1,
+                   .plateau_pct = 28, .plateau_log = 1, .gain = 5.6, .ki = 0.3, .kd = 8,
+                   .tau_temp = 1, .servo_off = 0.5, .noise = 3};
+    sim_result *r = run(&sc);
+    double t0 = PAUSE_AT + 25, t1 = PAUSE_AT + 100;
+    double held = sim_duty_mean(r, t0, t1);
+    int run_low = 0, worst = 0;
+    for (int i = 0; i < r->ns; i++)
+        if (r->s[i].t >= t0 && r->s[i].t < t1) {
+            run_low = r->s[i].duty <= 24 ? run_low + 1 : 0;
+            if (run_low > worst)
+                worst = run_low;
+        }
+    printf("    held %.1f%% (plateau fan 28%%), longest stretch on the minimum %d samples\n", held,
+           worst);
+    CHECK(held >= 26.0, "held %.1f%% vs plateau fan 28%%", held);
+    CHECK(worst <= 8, "fan sat on the console minimum for %d samples", worst);
+}
+
+/* The game resumes but only warms up to 69 C, under the 75 C the remembered
+ * target was settled at: the target must not leave the fan on the console
+ * minimum with the curve wanting more. */
+static void t_resume_cool_game(void) {
+    g_user_curve = 1;
+    double resume = PAUSE_AT + 60;
+    trace tr = {{{0, 40}, {20, 76}, {PAUSE_AT, 76}, {PAUSE_AT + 1, 63}, {resume, 62},
+                 {resume + 8, 69}, {resume + 80, 69}}, 7};
+    sim_scen sc = {.name = "cool", .user_curve = 1, .t_end = resume + 80, .temp = trace_temp, .user = &tr,
+                   .plateau = 1, .plateau_pct = 28, .plateau_log = 1, .gain = 5.6, .ki = 0.3,
+                   .kd = 8, .tau_temp = 1, .servo_off = 0.5};
+    sim_result *r = run(&sc);
+    double after = sim_duty_mean(r, resume + 20, resume + 80);
+    int lo = 100;
+    for (int i = 0; i < r->ns; i++)
+        if (r->s[i].t >= resume + 15 && r->s[i].t < resume + 80 && r->s[i].duty < lo)
+            lo = r->s[i].duty;
+    printf("    after resume: mean %.1f%%, min %d%% (curve at 69 C: %d%%)\n", after, lo, curve_at(69));
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > resume - 3 && r->s[i].t < resume + 60)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(after >= curve_at(69) - 4, "fan %.1f%% after the resume, curve %d%%", after, curve_at(69));
+    CHECK(lo >= curve_at(69) - 7, "fan fell to %d%% after the resume, curve %d%%", lo, curve_at(69));
+}
+
 /* ---- runner ---- */
 
 typedef struct test { const char *name; void (*fn)(void); } test;
@@ -330,6 +422,9 @@ static const test tests[] = {
     {"safety temperature", t_safety},
     {"no duty reading", t_no_duty},
     {"loading dip", t_loading_dip},
+    {"plateau: a climbing temp lifts the fan", t_plateau_rising},
+    {"plateau: noisy servo temp", t_plateau_noisy},
+    {"resume into a cooler game", t_resume_cool_game},
 };
 
 int main(int argc, char **argv) {

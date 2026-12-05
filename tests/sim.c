@@ -236,6 +236,14 @@ void fc_log(const char *fmt, ...) {
 
 /* ---- running a scenario ---- */
 
+void sim_user_curve(curve_config *c) {
+    static const curve_point pts[] = {{50, 13}, {55, 24}, {60, 26}, {65, 29},
+                                      {70, 33}, {74, 34}, {77, 37}, {80, 40}};
+    c->points_count = (int)(sizeof pts / sizeof pts[0]);
+    memcpy(c->points, pts, sizeof pts);
+}
+
+
 void sim_run(sim_loop_fn loop, volatile sig_atomic_t *running, const sim_scen *sc,
              sim_result *out) {
     static app_state st;
@@ -272,6 +280,8 @@ void sim_run(sim_loop_fn loop, volatile sig_atomic_t *running, const sim_scen *s
     st.cfg.plateau = sc->plateau;
     st.cfg.plateau_pct = sc->plateau_pct ? sc->plateau_pct : FC_PLATEAU_DEF_PCT;
     st.cfg.plateau_log = sc->plateau_log;
+    if (sc->user_curve)
+        sim_user_curve(&st.cfg);
 
     *running = 1;
     loop(&st);

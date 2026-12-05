@@ -111,15 +111,29 @@
  * over FC_PLATEAU_STEP_PCT_PER_C (% per C; 5 % short is 0.25 C), at most
  * FC_PLATEAU_STEP_MAX_C256 (0.3 C), within +-FC_PLATEAU_OFF_MAX_C. The fan
  * more than FC_PLATEAU_LIFT_PCT over the plateau fan puts the target over
- * the servo's temp at once. */
+ * the servo's temp at once.
+ *
+ * The plateau fan is a floor, not a fixed value: the duty to reach is the
+ * larger of it and the curve at the raw temp, so a game that warms up again
+ * under HI takes the fan up with it. The target starts from the model's
+ * offset for that duty (FC_PLATEAU_FF_MAX_C at most) and the steps only
+ * correct the rest. It is raised (less fan) at most FC_PLATEAU_UP_C256 a
+ * tick, and not at all while the fan is short: a target that follows every
+ * jump of the servo's noisy temp up and comes down slowly sits on the upper
+ * swings, and a climbing temp then released the fan before it raised it. */
 #define FC_PLATEAU_SLEW_C256 256
 #define FC_PLATEAU_DOWN_C256 38
 #define FC_PLATEAU_STEP_PCT_PER_C 20
 #define FC_PLATEAU_STEP_MAX_C256 77
 #define FC_PLATEAU_OFF_MAX_C 4
-/* The servo's temp is smoothed against noise, but a move this big (C) is
- * taken at once: the fall at the start of a pause. */
+#define FC_PLATEAU_UP_C256 77
+#define FC_PLATEAU_FF_MAX_C 6
+/* The servo's temp is smoothed against noise, but a fall this big (C) that
+ * shows in FC_PLATEAU_FALL_TICKS readings in a row is taken at once: the fall
+ * at the start of a pause. A rise is never taken at once, and a single
+ * reading under the average is noise. */
 #define FC_PLATEAU_TS_SNAP_C 2
+#define FC_PLATEAU_FALL_TICKS 2
 #define FC_PLATEAU_LIFT_PCT 6
 /* The target remembered for the resume is one that has stayed put for this
  * many ticks, not the last one written: a one-tick escape or a step in

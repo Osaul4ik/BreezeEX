@@ -25,6 +25,7 @@ typedef struct sim_scen {
     int plateau;       /* config: plateau on */
     int plateau_pct;   /* config: plateau fan; 0 = default */
     int plateau_log;
+    int user_curve;    /* config: the curve from the console logs (see sim_user_curve) */
     double disable_at; /* config: curve switched off at this time; 0 = never */
     double reenable_at;
     double tau_temp;   /* the servo's temperature filter, s; 0 = TAU_TEMP */
@@ -36,6 +37,10 @@ typedef struct sim_scen {
     double ki, kd;
     double noise;      /* +- C of sensor noise, a new value every 0.7 s */
 } sim_scen;
+
+/* The curve of the console logs: 50 C 13 %, 55 24, 60 26, 65 29, 70 33, 74 34,
+ * 77 37, 80 40. */
+void sim_user_curve(curve_config *c);
 
 typedef struct sim_write {
     double t;
