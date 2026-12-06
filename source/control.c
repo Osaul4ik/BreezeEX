@@ -3,6 +3,7 @@
 #include "guardctl.h"
 #include "history.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -16,10 +17,10 @@ volatile sig_atomic_t g_running = 1;
  * speed (13% in the menus, 23% while a game runs) is what a channel asks
  * for while it sits well below its own target, and at least one channel
  * (the intake one, target 100 C) always idles there. */
-static void read_channels(app_state *st) {
+static int read_channels(app_state *st) {
     fan_channel ch[FAN_CHANNELS];
     if (fan_channels(ch) == 0)
-        return;
+        return 0;
     int floor_q10 = -1;
     for (int i = 0; i < FAN_CHANNELS; i++)
         if (ch[i].duty_q10 >= 0 && ch[i].temp_c256 >= 0 && ch[i].target_c256 >= 0 &&
@@ -31,6 +32,47 @@ static void read_channels(app_state *st) {
     if (floor_q10 >= 0)
         st->console_min = (floor_q10 * 100 + 512) / 1024;
     app_unlock(st);
+    return 1;
+}
+
+/* A line a tick around a pause, a resume and a load change, for working
+ * out what the ICC does with the target: from a dip, the plateau, the
+ * landing after it, the jump guard or a temp step of FC_TRACE_STEP_C, to
+ * FC_TRACE_AFTER_TICKS after. Columns: CPU and SoC temps; the servo's own
+ * temp, the target it holds and the duty it asks for (channel 0, "*" when
+ * the reading is a tick old); the fan, its median, the duty wanted and the
+ * console minimum; the target read back at the tick's start and the one
+ * Breeze holds after it (a "!" when it was written this tick); the learned
+ * gain; the state: P plateau, L landing, D dip hold, G jump guard. */
+#define FC_TRACE_AFTER_TICKS 90
+#define FC_TRACE_STEP_C 3
+
+static void c256_str(char *b, int n, int v) {
+    if (v < 0)
+        snprintf(b, n, "-");
+    else
+        snprintf(b, n, "%d.%02d", v / 256, (v % 256) * 100 / 256);
+}
+
+static void trace_tick(const ctl_state *cs, const ctl_input *in, const fan_sample *s, int fresh,
+                       int readback, int wrote) {
+    char sv[16], tg[16], rb[16], nt[16];
+    c256_str(sv, sizeof sv, in->c0.temp_c256);
+    c256_str(tg, sizeof tg, in->c0.target_c256);
+    c256_str(rb, sizeof rb, readback);
+    c256_str(nt, sizeof nt, cs->target);
+    int ch_pct = in->c0.duty_q10 >= 0 ? (in->c0.duty_q10 * 100 + 512) / 1024 : -1;
+    fc_log("trace: cpu %d soc %d | servo %s%s tgt %s ask %d%% | fan %d%% f %d%% want %d%% min %d%% | "
+           "held %s now %s%s | gain %d.%d | %s%s%s%s",
+           s->cpu_c, s->soc_c, sv, fresh ? "" : "*", tg, ch_pct, s->duty_pct, cs->duty_f,
+           cs->desired, in->cmin, rb, nt, wrote ? "!" : "", cs->gain_x16 / 16,
+           (cs->gain_x16 % 16) * 10 / 16,
+#if FC_PLATEAU_HOLD
+           cs->ph.holding ? "P" : "", cs->resume_n > 0 ? "L" : "",
+#else
+           "", "",
+#endif
+           cs->dip_hold > 0 ? "D" : "", cs->guard_on ? "G" : "");
 }
 
 /* Stock learning. The firmware loads its own channel-0 target (91 C on a
@@ -102,6 +144,9 @@ void *fc_control_loop(void *arg) {
     int tick = 0;
     int retry_logged = 0;
     int logged_target = -1; /* the last target written to the log */
+    int trace_left = 0;     /* ticks of trace lines still to write */
+    int trace_temp = -1;    /* the temp a step is measured from */
+    int fast_last = -1;     /* the last temp the fast poll logged */
     ctl_state cs;
     ctl_init(&cs);
 
@@ -123,6 +168,10 @@ void *fc_control_loop(void *arg) {
             for (int i = 0; i < FC_PLATEAU_FAST_HZ && g_running; i++) {
                 usleep(1000000 / FC_PLATEAU_FAST_HZ);
                 int t = fan_read_temp_c();
+                /* the climb back, as the fast poll sees it */
+                if (t >= FC_PLATEAU_HI_C - 6 && t != fast_last)
+                    fc_log("fast: %dC", t);
+                fast_last = t;
                 /* never down: a target dropped at once kicks the fan up */
                 if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target >= cs.ph.target)
                     continue;
@@ -179,11 +228,13 @@ void *fc_control_loop(void *arg) {
          * minimum for the first 15 s of the plateau). */
         ++tick;
 #if FC_PLATEAU_HOLD
+        int fresh = 0;
         if (tick % 2 == 0 || cs.ph.armed || cs.plat_fast)
 #else
+        int fresh = 0;
         if (tick % 2 == 0)
 #endif
-            read_channels(st);
+            fresh = read_channels(st);
 
         /* Read the target back: the firmware replaces it when a game starts
          * or closes, and then the stock value is in it. The other target in
@@ -278,7 +329,7 @@ void *fc_control_loop(void *arg) {
         }
 #endif
 
-        int changed = new_target != cs.target;
+        int changed = new_target != cs.target, wrote = 0;
         cs.target = new_target;
         /* Rewrite when the target moves or the read-back differs (the
          * firmware reset it); without a read-back, every 2 s as before. */
@@ -304,6 +355,7 @@ void *fc_control_loop(void *arg) {
                     fc_lock_note_failed(st->last_c256);
             }
             app_unlock(st);
+            wrote = still_on && rc == 0;
             if (!still_on) {
                 cs.target = -1;
             } else if (rc == 0) {
@@ -312,15 +364,40 @@ void *fc_control_loop(void *arg) {
                 int quiet = cs.plat_fast && abs(cs.target - logged_target) < 128;
                 if (changed && !quiet) {
                     logged_target = cs.target;
-                    fc_log("ctl: target %d.%02dC (fan %d%% -> want %d%%, temp %dC)",
-                           cs.target / 256, (cs.target % 256) * 100 / 256, cs.duty_f,
-                           cs.desired, temp_raw);
+                    /* the servo's own temp too: the ICC steers from it, not
+                     * from the CPU sensor */
+                    int sv = in.c0.temp_c256;
+                    if (sv >= 0)
+                        fc_log("ctl: target %d.%02dC (fan %d%% -> want %d%%, temp %dC, servo %d.%dC)",
+                               cs.target / 256, (cs.target % 256) * 100 / 256, cs.duty_f,
+                               cs.desired, temp_raw, sv / 256, (sv % 256) * 10 / 256);
+                    else
+                        fc_log("ctl: target %d.%02dC (fan %d%% -> want %d%%, temp %dC)",
+                               cs.target / 256, (cs.target % 256) * 100 / 256, cs.duty_f,
+                               cs.desired, temp_raw);
                 }
             } else {
                 cs.target = -1;
                 fc_log("ctl: write failed");
             }
         }
+
+        /* the trace window: opened by a pause, a landing, the guard or a
+         * temp step, kept open FC_TRACE_AFTER_TICKS after */
+        int step = trace_temp >= 0 && abs(temp_raw - trace_temp) >= FC_TRACE_STEP_C;
+        int busy = cs.dip_hold > 0 || cs.guard_on || step;
+#if FC_PLATEAU_HOLD
+        busy = busy || cs.ph.holding || cs.plat_fast || cs.resume_n > 0;
+#endif
+        if (busy)
+            trace_left = FC_TRACE_AFTER_TICKS;
+        if (trace_left > 0) {
+            trace_tick(&cs, &in, &s, fresh, readback, wrote);
+            trace_left--;
+        }
+        /* a step is from where the temp sat a few seconds ago */
+        if (trace_temp < 0 || tick % 4 == 0)
+            trace_temp = temp_raw;
     }
     return NULL;
 }
