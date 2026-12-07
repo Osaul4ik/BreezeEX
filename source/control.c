@@ -177,9 +177,19 @@ void *fc_control_loop(void *arg) {
                     continue;
                 int put = cs.ph.target;
                 /* in the band under HI + hysteresis the plateau stays on and
-                 * steers on; the target goes back from HI + hysteresis up */
-                if (t < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C)
-                    continue;
+                 * steers on; the target goes back from HI + hysteresis up.
+                 * The load jumping in (the game out of the menu) would run
+                 * the fan to 50 % on the plateau's low target for the 1-3 s
+                 * until the full tick: the target goes a degree under the
+                 * temp at once, the fan then wants about the plateau's. */
+                int band = t < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C;
+                if (band) {
+                    put = t * 256 - 256;
+                    if (put > cs.ph.target)
+                        put = cs.ph.target;
+                    if (put <= cs.target + 128)
+                        continue;
+                }
                 int still_on, rc = 0;
                 app_lock(st);
                 still_on = st->cfg.enabled && !st->stopping;
@@ -196,10 +206,12 @@ void *fc_control_loop(void *arg) {
                 if (still_on && rc == 0) {
                     cs.target = put;
                     if (cs.plat_log)
-                        fc_log("ctl: plateau resume at %dC, target back to %d.%02dC", t,
+                        fc_log(band ? "ctl: plateau band at %dC, target up to %d.%02dC"
+                                    : "ctl: plateau resume at %dC, target back to %d.%02dC", t,
                                cs.target / 256, (cs.target % 256) * 100 / 256);
                 }
-                break;
+                if (!band)
+                    break;
             }
         } else
 #endif
