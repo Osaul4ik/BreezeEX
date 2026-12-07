@@ -134,6 +134,8 @@
 /* On the landing after a resume the remembered target is trusted: it only
  * comes down this much a tick (0.25 C), never the 1 C slew. */
 #define FC_PLATEAU_LAND_DOWN_C256 64
+#define FC_PLATEAU_LAND_FAST_C256 160 /* the landing's step with the fan far under, standing */
+#define FC_PLATEAU_LAND_FAST_PCT 8
 /* The landing pulls a target the fan is stuck under at most this far under
  * the servo's temp, C. */
 #define FC_PLATEAU_PULL_C 8

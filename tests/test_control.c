@@ -401,6 +401,47 @@ static void t_flap(void) {
     CHECK(tg <= 2, "plateau resumed %d times", tg);
 }
 
+/* A game paused for 7 s and resumed for 12 s, three times over (the console
+ * log of 14:51): the fan under the curve for the whole of a resume, at
+ * 75-80 C with the fan on 25-28% where the curve says 37-39%. */
+static trace toggle_trace = {{{0, 40}, {20, 75}, {100, 75}, {103, 63}, {110, 63}, {110.5, 77},
+                              {122, 78}, {123, 63}, {131, 63}, {131.5, 78}, {143, 78},
+                              {144, 63}, {151, 63}, {151.5, 78}, {200, 78}}, 15};
+
+static void t_toggle(void) {
+    sim_scen sc = {.points = user_curve, .points_count = USER_N, .name = "toggle", .t_end = 200,
+                   .temp = trace_temp, .user = &toggle_trace, .plateau = 1, .plateau_pct = 30,
+                   .plateau_log = 1, .gain = 8, .ki = 0.5, .int_min = -30, .tau_temp = 1,
+                   .servo_off = 0.5, .noise = 1};
+    sim_result *r = run(&sc);
+    static const double res[3] = {110.5, 131.5, 151.5};
+    double low = 0, worst = 100;
+    int peak = 0;
+    for (int k = 0; k < 3; k++) {
+        double m = sim_duty_mean(r, res[k] + 4, res[k] + 12);
+        if (k == 0 || m < worst)
+            worst = m;
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t >= res[k] + 4 && r->s[i].t < res[k] + 12 && r->s[i].duty <= 28)
+                low += 1;
+        int pk = sim_duty_max(r, res[k], res[k] + 14);
+        if (pk > peak)
+            peak = pk;
+    }
+    printf("    worst resume mean %.1f%% (curve %d%%), %.0f samples at <= 28%% in the resumes, peak %d%%\n",
+           worst, user_at(78), low, peak);
+    if (getenv("SIM_DUMP")) {
+        fputs(r->log, stdout);
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > 98 && r->s[i].t < 160)
+                printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
+    }
+    CHECK(worst >= user_at(78) - 8, "a resume's fan %.1f%% vs curve %d%%", worst, user_at(78));
+    CHECK(low <= 3, "%.0f samples on the low side at a hot servo", low);
+    CHECK(peak <= user_at(78) + 8, "peak %d%% (curve %d%%)", peak, user_at(78));
+}
+
 static void t_fast_poll(void) {
     sim_scen sc = {.name = "fast", .t_end = 260, .temp = trace_temp, .user = &pause_trace, .plateau = 1};
     sim_result *r = run(&sc);
@@ -501,6 +542,7 @@ static const test tests[] = {
     {"game at 67-70 C: no plateau flapping", t_game_at_hi},
     {"climb back after a pause: landing adds fan", t_climb_back},
     {"plateau stays on while the load swings across HI", t_flap},
+    {"quick pause/resume toggling: the fan stays with the curve", t_toggle},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},

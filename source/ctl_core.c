@@ -381,6 +381,14 @@ static void learn_gain(ctl_state *cs, const ctl_input *in) {
     int g = gain_sample_x16(&in->c0, in->duty_pct, in->cmin);
     if (g < 0)
         return;
+    /* a sample is noisy (the servo's temp swings 2 C a second): one far from
+     * the learned gain moves it by no more than a half either way, a lone
+     * 23 %/C among 10-13 (log 14:49:22) did not read the ICC, and a gain
+     * too high puts the targets too near the temp and the fan under */
+    if (g > cs->gain_x16 * 3 / 2)
+        g = cs->gain_x16 * 3 / 2;
+    if (g < cs->gain_x16 * 2 / 3)
+        g = cs->gain_x16 * 2 / 3;
     cs->gain_x16 += (g - cs->gain_x16) / 4;
     if (cs->gain_x16 < FC_CTL_GAIN_MIN * 16)
         cs->gain_x16 = FC_CTL_GAIN_MIN * 16;
@@ -576,6 +584,13 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         else
             down = target > cs->plat_ts + (floor ? 0 : C256(1) / 2) ? FC_PLATEAU_SLEW_C256
                                                                      : FC_PLATEAU_DOWN_C256;
+        /* the landing with the fan standing well under the wanted one, not
+         * on the minimum (so the pull above is not for it), and not moving:
+         * the servo's temp at 75-80 C with the fan on 25-28 % for 15 s at
+         * 0.25 C a tick (log 14:51:17-32). Faster, while it stands. */
+        if (!lift && !floor && in->duty_pct < pct - FC_PLATEAU_LAND_FAST_PCT && cs->stable_n >= 2 &&
+            down < FC_PLATEAU_LAND_FAST_C256)
+            down = FC_PLATEAU_LAND_FAST_C256;
         target = target - want > down ? target - down : want;
     }
     /* small moves are not written */
