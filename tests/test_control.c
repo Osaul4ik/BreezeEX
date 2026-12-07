@@ -224,7 +224,8 @@ static void t_console_pid(void) {
     CHECK(fabs(held - 28) <= 3.0, "held %.1f%% vs plateau fan 28%%", held);
     /* +-1.5 C sensor noise: a few % of wobble */
     CHECK(hi <= 36, "fan up to %d%% on the plateau", hi);
-    CHECK(peak <= curve_at(76) + 6, "peak %d%% on the landing (curve %d%%)", peak, curve_at(76));
+    /* the fast poll restores the target at HI + hysteresis now, a few C later */
+    CHECK(peak <= curve_at(76) + 8, "peak %d%% on the landing (curve %d%%)", peak, curve_at(76));
     CHECK(fabs(after - curve_at(76)) <= 4, "%.1f%% after the landing (curve %d%%)", after,
           curve_at(76));
 }
@@ -351,13 +352,55 @@ static void t_climb_back(void) {
                 printf("  t %6.1f temp %d duty %d hold %d icc %.2f\n", r->s[i].t, r->s[i].temp,
                        r->s[i].duty, r->s[i].hold, r->s[i].icc_target / 256.0);
     }
-    CHECK(lo_run <= 5, "%d s on the console minimum on the landing", lo_run);
+    /* the plateau now waits FC_PLATEAU_EXIT_TICKS s at HI before it ends
+     * (the top hysteresis), and its target sits at the temp meanwhile */
+    CHECK(lo_run <= 13, "%d s on the console minimum on the landing", lo_run);
     CHECK(land >= user_at(70) - 4, "landing %.1f%% vs curve %d%%", land, user_at(70));
-    CHECK(peak <= user_at(78) + 12, "peak %d%% (curve %d%%)", peak, user_at(78));
+    CHECK(peak <= user_at(78) + 8, "peak %d%% (curve %d%%)", peak, user_at(78));
 }
 
 /* The resume is caught by the fast poll: the remembered target is back in
  * the fan within 0.15 s of the temperature crossing HI. */
+/* A game whose load swings 62..72 C every 8 s (the console log of 09:29):
+ * the plateau used to start and end ten times in a minute, each end moving
+ * the target. With the hysteresis on top it starts once and holds. */
+static double flap_temp(double t, void *u) {
+    (void)u;
+    if (t < 20)
+        return 40 + 32 * t / 20;
+    if (t < 100) {
+        double p = fmod(t - 20, 8);
+        if (p < 4)
+            return 72;
+        if (p < 5)
+            return 72 - 10 * (p - 4);
+        if (p < 7)
+            return 62;
+        return 62 + 10 * (p - 7);
+    }
+    return 75;
+}
+
+static int count_str(const char *s, const char *pat) {
+    int n = 0;
+    for (; s && (s = strstr(s, pat)); s++)
+        n++;
+    return n;
+}
+
+static void t_flap(void) {
+    sim_scen sc = {.name = "flap", .t_end = 200, .temp = flap_temp, .plateau = 1, .plateau_log = 1};
+    sim_result *r = run(&sc);
+    int on = count_str(r->log, "plateau fan");
+    int tg = count_str(r->log, "plateau resume");
+    double mean = sim_duty_mean(r, 40, 100);
+    printf("    plateau started %d times, resumed %d times, fan mean %.1f%% in the swinging\n", on, tg, mean);
+    if (getenv("SIM_DUMP"))
+        fputs(r->log, stdout);
+    CHECK(on <= 2, "plateau started %d times", on);
+    CHECK(tg <= 2, "plateau resumed %d times", tg);
+}
+
 static void t_fast_poll(void) {
     sim_scen sc = {.name = "fast", .t_end = 260, .temp = trace_temp, .user = &pause_trace, .plateau = 1};
     sim_result *r = run(&sc);
@@ -457,6 +500,7 @@ static const test tests[] = {
     {"noisy servo, slow warm-up after the pause", t_noisy_slow_resume},
     {"game at 67-70 C: no plateau flapping", t_game_at_hi},
     {"climb back after a pause: landing adds fan", t_climb_back},
+    {"plateau stays on while the load swings across HI", t_flap},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
     {"a console reset ends the plateau", t_console_reset},

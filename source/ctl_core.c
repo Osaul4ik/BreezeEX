@@ -73,8 +73,19 @@ static int plateau_hold_update(plateau_hold *h, int temp_raw, int log_on) {
     /* Starts only well under HI (a pause drops 10 C at once): a game that
      * runs right at HI (67-70 C) flipped it on and off every second, and
      * every resume moved the target. Once on, it holds up to HI. */
-    int hold = h->armed && temp_raw < FC_PLATEAU_HI_C && h->target >= 0 &&
-               (h->holding || temp_raw < FC_PLATEAU_HI_C - FC_PLATEAU_ENTRY_C);
+    /* Hysteresis on top: once on, it ends only at HI + EXIT_HYST_C, or when
+     * the temp has stayed at/over HI for EXIT_TICKS in a row. A game whose
+     * load swung 62..72 C every 4 s (seen on the console) started and ended
+     * it ten times in a minute, each end moving the target. */
+    h->hi_run = h->holding && temp_raw >= FC_PLATEAU_HI_C ? h->hi_run + 1 : 0;
+    int hold = h->armed && h->target >= 0;
+    if (hold) {
+        if (h->holding)
+            hold = temp_raw < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C &&
+                   h->hi_run < FC_PLATEAU_EXIT_TICKS;
+        else
+            hold = temp_raw < FC_PLATEAU_HI_C - FC_PLATEAU_ENTRY_C;
+    }
     if (hold) {
         if (++h->held_n == FC_PLATEAU_LOG_TICKS)
             PLOG(log_on, "ctl: plateau on (temp %dC, resume target %d.%02dC)", temp_raw,
@@ -165,6 +176,22 @@ void ctl_reset(ctl_state *cs) {
 #endif
 }
 
+int ctl_band_target(const ctl_state *cs, int temp_c) {
+#if FC_PLATEAU_HOLD
+    if (cs->ph.target < 0)
+        return -1;
+    /* At the temp: the ICC answers a climb over a far lower target with a
+     * fan spike, at the temp it sits on the console minimum. */
+    int off = 0;
+    int rt = C256(temp_c) - off;
+    return rt < cs->ph.target ? rt : cs->ph.target;
+#else
+    (void)cs;
+    (void)temp_c;
+    return -1;
+#endif
+}
+
 void ctl_forget_plateau(ctl_state *cs) {
 #if FC_PLATEAU_HOLD
     if (cs->ph.held_n >= FC_PLATEAU_LOG_TICKS)
@@ -234,7 +261,7 @@ static void plateau_stage(ctl_state *cs, const ctl_input *in, tick *t) {
     /* The game resumed and the fast poll did not catch it: the remembered
      * target goes back now, never down (a drop kicks the fan up; from a
      * target already over it the landing below steers down gently). */
-    if (t->was_holding && t->temp_raw >= FC_PLATEAU_HI_C && cs->ph.target >= 0 &&
+    if (t->was_holding && !t->plat_frozen && t->temp_raw >= FC_PLATEAU_HI_C && cs->ph.target >= 0 &&
         cs->target >= 0 && cs->target < cs->ph.target) {
         cs->target = cs->ph.target;
         PLOG(cs->plat_log, "ctl: plateau resume at %dC, target back to %d.%02dC", t->temp_raw,
@@ -477,6 +504,10 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
      * the one now, which a game jumping back is already at */
     int ts_hi = ts > cs->plat_ts ? ts : cs->plat_ts;
     int on_min = in->cmin >= 0 && in->duty_pct <= in->cmin + 1;
+    /* the landing's reference: the servo's temp, but not under the CPU's (a
+     * servo reading still lagging a game jumping back would pull the target
+     * far under the temp and run the fan over) */
+    int ref = ts_hi > C256(t->temp_raw) ? ts_hi : C256(t->temp_raw);
     /* the landing's hold point: the servo's temp less the learned gain's
      * worth of the wanted fan (an integrating servo learns a big gain and
      * holds near its temp) */
@@ -485,7 +516,7 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         int off = (pct - in->cmin) * 256 * 16 / cs->gain_x16;
         if (off > C256(FC_PLATEAU_OFF_MAX_C))
             off = C256(FC_PLATEAU_OFF_MAX_C);
-        hold = ts_hi - off;
+        hold = ref - off;
     }
     if (lifted) {
         /* over the servo's temp as it is now, not the smoothed one */
@@ -493,15 +524,15 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         if (target < over)
             target = over;
     } else if (!lift && on_min && err > FC_CTL_DEADBAND_UP_PCT &&
-               target > ts_hi - C256(FC_PLATEAU_PULL_C)) {
+               target > ref - C256(FC_PLATEAU_PULL_C)) {
         /* the landing with the fan stuck on the console minimum at or over
          * the target: the servo's integral wound down on the plateau and a
          * climbing temp unwinds it too slowly (30 s on 23 % on the console),
          * so pull the target under the servo's temp, a bounded way */
-        int lo = ts_hi - C256(FC_PLATEAU_PULL_C);
-        if (target > ts_hi)
-            target = ts_hi;
-        target = target - lo > FC_PLATEAU_LAND_DOWN_C256 ? target - FC_PLATEAU_LAND_DOWN_C256 : lo;
+        int lo = ref - C256(FC_PLATEAU_PULL_C);
+        if (target > ref)
+            target = ref;
+        target = target - lo > FC_PLATEAU_PULL_C256 ? target - FC_PLATEAU_PULL_C256 : lo;
     } else if (!lift && hold >= 0 && !on_min && in->duty_pct >= pct - FC_CTL_DEADBAND_UP_PCT &&
                target < hold - C256(1) / 4) {
         /* the fan is back near the wanted one: catch it at the hold point
@@ -547,6 +578,15 @@ static int steer_plateau(ctl_state *cs, const ctl_input *in, const tick *t) {
         PLOG(cs->plat_log, "ctl: plateau fan %d%% (fan %d%%, temp %dC, servo %dC, console min %d%%)",
              in->plat_pct, t->duty_f, t->temp_raw,
              (in->c0.temp_c256 >= 0 ? in->c0.temp_c256 : C256(t->temp_raw)) / 256, in->cmin);
+    /* In the band at/over HI the plateau stays on (hysteresis), with the
+     * target over the temp: the plateau's own, far lower, would run the fan
+     * up (78 % at 71 C in the sim). Not lowered here: down it goes again
+     * once the temp is under HI. */
+    if (t->was_holding && t->temp_raw >= FC_PLATEAU_HI_C && in->duty_pct > in->plat_pct + FC_PLATEAU_BAND_OVER_PCT) {
+        int bt = ctl_band_target(cs, t->temp_raw);
+        if (bt >= 0)
+            return bt > cs->target ? bt : cs->target;
+    }
     return steer_hold(cs, in, t, in->plat_pct, !t->was_holding, 1);
 }
 #endif

@@ -82,6 +82,7 @@ typedef struct plateau_hold {
     int target; /* target to put back at resume, 1/256 C, -1 = none */
     int holding;
     int held_n; /* ticks of the current hold */
+    int hi_run; /* consecutive ticks at/over HI while holding */
 } plateau_hold;
 #endif
 
@@ -138,6 +139,11 @@ void ctl_reset(ctl_state *cs);
 /* The console reset the fan target (a game started or closed): the target
  * remembered for a plateau resume belonged to the session before it. */
 void ctl_forget_plateau(ctl_state *cs);
+/* While the plateau holds and the temp is in the band at/over HI (the
+ * hysteresis): the target to have in, a little over the temp so the ICC
+ * answers the climb with the console minimum and not a spike, never over
+ * the remembered target; -1 for none. */
+int ctl_band_target(const ctl_state *cs, int temp_c);
 
 /* One tick. Returns the target to write, 1/256 C. cs->target is not
  * updated: the caller sets it to the returned value once decided. */

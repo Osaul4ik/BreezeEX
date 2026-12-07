@@ -106,6 +106,15 @@
  * start it (it flipped on/off every second there). */
 #define FC_PLATEAU_ENTRY_C 4
 #define FC_PLATEAU_ARM_TICKS 3
+/* The top hysteresis: a plateau on ends at HI + EXIT_HYST_C, or when the temp
+ * has stayed at/over HI for EXIT_TICKS in a row; a load swinging across HI
+ * (4 s at 72 C, 4 s at 62 C) keeps it on. */
+#define FC_PLATEAU_EXIT_HYST_C 3
+#define FC_PLATEAU_EXIT_TICKS 7
+/* In the band the plateau steers as ever (its fan holds); only a fan this
+ * far over the plateau's puts the target at the temp, so a climb is not
+ * answered with a run-away. */
+#define FC_PLATEAU_BAND_OVER_PCT 6
 #define FC_PLATEAU_LOG_TICKS 5 /* shorter holds are not logged */
 /* Plateau steering (see steer_hold). The ICC kicks the fan up when the
  * target drops fast (5 C/s: +30-45 %) and drops it to the console minimum
@@ -127,6 +136,7 @@
 /* The landing pulls a target the fan is stuck under at most this far under
  * the servo's temp, C. */
 #define FC_PLATEAU_PULL_C 3
+#define FC_PLATEAU_PULL_C256 128 /* per tick */
 #define FC_PLATEAU_STEP_PCT_PER_C 20
 #define FC_PLATEAU_STEP_MAX_C256 128
 #define FC_PLATEAU_OFF_MAX_C 4

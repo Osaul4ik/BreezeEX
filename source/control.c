@@ -175,21 +175,26 @@ void *fc_control_loop(void *arg) {
                 /* never down: a target dropped at once kicks the fan up */
                 if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target >= cs.ph.target)
                     continue;
+                int put = cs.ph.target;
+                /* in the band under HI + hysteresis the plateau stays on and
+                 * steers on; the target goes back from HI + hysteresis up */
+                if (t < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C)
+                    continue;
                 int still_on, rc = 0;
                 app_lock(st);
                 still_on = st->cfg.enabled && !st->stopping;
                 if (still_on) {
-                    fc_lock_note_target(cs.ph.target);
-                    rc = fan_set_target_c256(cs.ph.target);
-                    st->current_setpoint = rc == 0 ? cs.ph.target : -1;
+                    fc_lock_note_target(put);
+                    rc = fan_set_target_c256(put);
+                    st->current_setpoint = rc == 0 ? put : -1;
                     if (rc == 0)
-                        st->last_c256 = cs.ph.target;
+                        st->last_c256 = put;
                     else
                         fc_lock_note_failed(st->last_c256);
                 }
                 app_unlock(st);
                 if (still_on && rc == 0) {
-                    cs.target = cs.ph.target;
+                    cs.target = put;
                     if (cs.plat_log)
                         fc_log("ctl: plateau resume at %dC, target back to %d.%02dC", t,
                                cs.target / 256, (cs.target % 256) * 100 / 256);
