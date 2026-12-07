@@ -518,20 +518,7 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
             off = C256(FC_PLATEAU_OFF_MAX_C);
         hold = ref - off;
     }
-    if (lift && first && cs->gain_x16 > 0 && in->cmin >= 0 && pct > in->cmin && duty_f >= pct) {
-        /* the plateau's start with the fan still over the plateau fan: the
-         * target goes to the servo's temp less the wanted fan's worth at
-         * once (not walked down 1 C a second from the game's, 15 s on the
-         * console minimum: the fan is far over it's wanted one, a step down
-         * to near the temp only takes the fan down to the plateau's) */
-        int off = (pct - in->cmin) * 256 * 16 / cs->gain_x16;
-        if (off > C256(FC_PLATEAU_OFF_MAX_C))
-            off = C256(FC_PLATEAU_OFF_MAX_C);
-        if (ts - off < target) {
-            target = ts - off;
-            cs->plat_off = cs->plat_ts - target;
-        }
-    } else if (lifted) {
+    if (lifted) {
         /* over the servo's temp as it is now, not the smoothed one */
         int over = ts + C256(1) / 2;
         if (target < over)

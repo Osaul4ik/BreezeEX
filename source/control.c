@@ -146,6 +146,7 @@ void *fc_control_loop(void *arg) {
     int logged_target = -1; /* the last target written to the log */
     int trace_left = 0;     /* ticks of trace lines still to write */
     int trace_temp = -1;    /* the temp a step is measured from */
+    int fast_prev = -1;     /* the fast poll's reading before */
     int fast_last = -1;     /* the last temp the fast poll logged */
     ctl_state cs;
     ctl_init(&cs);
@@ -172,6 +173,8 @@ void *fc_control_loop(void *arg) {
                 if (t >= FC_PLATEAU_HI_C - 6 && t != fast_last)
                     fc_log("fast: %dC", t);
                 fast_last = t;
+                int prev_t = fast_prev;
+                fast_prev = t;
                 /* never down: a target dropped at once kicks the fan up */
                 if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target >= cs.ph.target)
                     continue;
@@ -184,7 +187,12 @@ void *fc_control_loop(void *arg) {
                  * temp at once, the fan then wants about the plateau's. */
                 int band = t < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C;
                 if (band) {
-                    put = t * 256 - 256;
+                    /* the fast reading is noisy (a menu's 64..70 C within a
+                     * second): only two in a row at/over HI are a jump, and
+                     * the lower of the two is the temp */
+                    if (prev_t < FC_PLATEAU_HI_C)
+                        continue;
+                    put = (t < prev_t ? t : prev_t) * 256 - 256;
                     if (put > cs.ph.target)
                         put = cs.ph.target;
                     if (put <= cs.target + 128)
