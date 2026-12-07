@@ -193,16 +193,17 @@ void *fc_control_loop(void *arg) {
                     if (prev_t < FC_PLATEAU_HI_C)
                         continue;
                     /* under it by the plateau fan's worth at the learned
-                     * gain (1..3 C): a degree flat let the fan fall from
-                     * 40 % to the minimum for 4 s (log 10:54:41) */
-                    int off = 256;
+                     * gain (2..3 C): a degree let the fan fall from 31 % to
+                     * the minimum for 3 s (log 11:02:01), the servo's temp
+                     * being under the CPU's */
+                    int off = 512;
                     app_lock(st);
                     int pp = st->cfg.plateau_pct, cm = st->console_min;
                     app_unlock(st);
                     if (cs.gain_x16 > 0 && cm >= 0 && pp > cm)
                         off = (pp - cm) * 256 * 16 / cs.gain_x16;
-                    if (off < 256)
-                        off = 256;
+                    if (off < 512)
+                        off = 512; /* the servo reads 1-2 C under the CPU's */
                     if (off > 768)
                         off = 768;
                     put = (t < prev_t ? t : prev_t) * 256 - off;
