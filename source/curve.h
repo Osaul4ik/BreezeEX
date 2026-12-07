@@ -135,8 +135,8 @@
 #define FC_PLATEAU_LAND_DOWN_C256 64
 /* The landing pulls a target the fan is stuck under at most this far under
  * the servo's temp, C. */
-#define FC_PLATEAU_PULL_C 3
-#define FC_PLATEAU_PULL_C256 128 /* per tick */
+#define FC_PLATEAU_PULL_C 8
+#define FC_PLATEAU_PULL_C256 256 /* per tick */
 #define FC_PLATEAU_STEP_PCT_PER_C 20
 #define FC_PLATEAU_STEP_MAX_C256 128
 #define FC_PLATEAU_OFF_MAX_C 4
