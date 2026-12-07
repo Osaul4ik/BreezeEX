@@ -80,6 +80,7 @@ typedef struct plateau_hold {
     int armed;  /* held HI for ARM_TICKS in a row, not left through the bottom since */
     int hi_n;   /* consecutive ticks at/over HI, capped at ARM_TICKS */
     int target; /* target to put back at resume, 1/256 C, -1 = none */
+    int settled; /* target was held for STABLE ticks at/over HI (else: provisional) */
     int holding;
     int held_n; /* ticks of the current hold */
     int hi_run; /* consecutive ticks at/over HI while holding */
@@ -113,9 +114,11 @@ typedef struct ctl_state {
     plateau_hold ph;
     int plat_fast;  /* the plateau fan holds: control.c polls the temp fast */
     int tgt_still;  /* ticks the target has stayed the same */
+    int hot_still;  /* ticks at/over HI with the target unchanged (the resume target's proof) */
     int plat_ts;    /* plateau: the servo's temp, smoothed, 1/256 C, -1 none */
     int plat_off;   /* plateau: the target's offset under it, 1/256 C */
     int resume_n;   /* ticks left of the post-resume hold, 0 = none */
+    int gain_hold;  /* ticks left without gain learning after a landing */
 #endif
 } ctl_state;
 

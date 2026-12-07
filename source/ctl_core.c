@@ -55,6 +55,7 @@ static int jump_hist_c(const jump_hist *p) {
 static void plateau_hold_reset(plateau_hold *h) {
     h->armed = h->hi_n = h->holding = h->held_n = 0;
     h->target = -1;
+    h->settled = 0;
 }
 
 /* One call per tick with the raw temp. 1 = the plateau fan is in charge;
@@ -170,9 +171,11 @@ void ctl_reset(ctl_state *cs) {
     plateau_hold_reset(&cs->ph);
     cs->plat_fast = 0;
     cs->tgt_still = 0;
+    cs->hot_still = 0;
     cs->plat_ts = -1;
     cs->plat_off = 0;
     cs->resume_n = 0;
+    cs->gain_hold = 0;
 #endif
 }
 
@@ -362,6 +365,17 @@ static void track_servo(ctl_state *cs, const ctl_input *in) {
  * while the duty has settled: the response lags, so a moving duty belongs to
  * an earlier temperature than the one it is paired with. */
 static void learn_gain(ctl_state *cs, const ctl_input *in) {
+#if FC_PLATEAU_HOLD
+    /* Landing after a resume: the duty lags the temp, the sample is wrong. */
+    if (cs->resume_n > 0) {
+        cs->gain_hold = FC_GAIN_HOLD_TICKS;
+        return;
+    }
+    if (cs->gain_hold > 0) {
+        cs->gain_hold--;
+        return;
+    }
+#endif
     if (in->tick % 2 != 0 || cs->stable_n < 2 || in->duty_pct < 0)
         return;
     int g = gain_sample_x16(&in->c0, in->duty_pct, in->cmin);
@@ -603,8 +617,10 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
         cs->target = fan_stock_c256();
 #if FC_PLATEAU_HOLD
     /* The plateau has priority over the curve and its rules. */
-    if (t->plat_frozen)
+    if (t->plat_frozen) {
+        cs->hot_still = 0;
         return steer_plateau(cs, in, t);
+    }
 #endif
 #if FC_PLATEAU_HOLD
     /* Just resumed: the remembered target is in, and from there the fan is
@@ -621,7 +637,9 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
             cs->resume_n = 0;
             cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         } else {
-            return steer_hold(cs, in, t, cs->desired, held == 0, 0);
+            int r = steer_hold(cs, in, t, cs->desired, held == 0, 0);
+            cs->hot_still = t->temp_raw >= FC_PLATEAU_HI_C && r == cs->target ? cs->hot_still + 1 : 0;
+            return r;
         }
     }
 #endif
@@ -723,9 +741,21 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
      * under way when the game is paused is not what comes back; the first
      * after a start or a console reset is taken as it is. */
     cs->tgt_still = new_target == cs->target ? cs->tgt_still + 1 : 0;
-    if (in->plat_on && temp_raw >= FC_PLATEAU_HI_C &&
-        (cs->ph.target < 0 || cs->tgt_still >= FC_PLATEAU_STABLE_TICKS))
-        cs->ph.target = new_target;
+    /* The proof is ticks spent HOT with the target unchanged: counting the
+     * cold ticks before the game started (tgt_still) saved the cold target
+     * (59 C under a 71 C game) as "settled" on the first hot tick, and the
+     * next resume wrote it back: +12 C over the target, fan 27 -> 47 %. Until a
+     * target has settled hot, the remembered one is provisional and never
+     * below what the curve's duty needs at this temp (ff_target). */
+    cs->hot_still = temp_raw >= FC_PLATEAU_HI_C && new_target == cs->target ? cs->hot_still + 1 : 0;
+    if (in->plat_on && temp_raw >= FC_PLATEAU_HI_C) {
+        if (cs->hot_still >= FC_PLATEAU_STABLE_TICKS) {
+            cs->ph.target = new_target;
+            cs->ph.settled = 1;
+        } else if (!cs->ph.settled) {
+            cs->ph.target = new_target > ff_target ? new_target : ff_target;
+        }
+    }
 #endif
     return new_target;
 }

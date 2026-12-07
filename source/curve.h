@@ -162,6 +162,10 @@
  * curve (settled, at least FC_PLATEAU_RESUME_MIN_TICKS). */
 #define FC_PLATEAU_RESUME_TICKS 30
 #define FC_PLATEAU_RESUME_MIN_TICKS 5
+/* The gain is not learned during the landing and this many ticks after it:
+ * the duty lags the temp there, so extra/over reads 3-4 %/C against the
+ * 10+ of the settled servo, and hold/ff_target then sit too low. */
+#define FC_GAIN_HOLD_TICKS 6
 /* The console resetting the fan target (a game starting or closing, seen as
  * a real firmware reset, not another tool) ends the plateau: the remembered
  * target belonged to the session before it. 0 = keep it, as before. */
