@@ -192,7 +192,20 @@ void *fc_control_loop(void *arg) {
                      * the lower of the two is the temp */
                     if (prev_t < FC_PLATEAU_HI_C)
                         continue;
-                    put = (t < prev_t ? t : prev_t) * 256 - 256;
+                    /* under it by the plateau fan's worth at the learned
+                     * gain (1..3 C): a degree flat let the fan fall from
+                     * 40 % to the minimum for 4 s (log 10:54:41) */
+                    int off = 256;
+                    app_lock(st);
+                    int pp = st->cfg.plateau_pct, cm = st->console_min;
+                    app_unlock(st);
+                    if (cs.gain_x16 > 0 && cm >= 0 && pp > cm)
+                        off = (pp - cm) * 256 * 16 / cs.gain_x16;
+                    if (off < 256)
+                        off = 256;
+                    if (off > 768)
+                        off = 768;
+                    put = (t < prev_t ? t : prev_t) * 256 - off;
                     if (put > cs.ph.target)
                         put = cs.ph.target;
                     if (put <= cs.target + 128)
