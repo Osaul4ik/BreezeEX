@@ -48,6 +48,7 @@
  * deadband is the error the loop already tolerates, so this is the first
  * error it should stop walking toward. */
 #define FC_CTL_ESCAPE_PCT (2 * FC_CTL_DEADBAND_PCT)
+#define FC_CTL_ESCAPE_BELOW_C256 256 /* the escape's target lower by this on a rise from the minimum */
 /* ICC gain: % of fan duty per C the servo's temperature is over its target.
  * Every step size and jump below is derived from it. It is measured on the
  * console (see learn_gain in control.c) and starts from the value the steps

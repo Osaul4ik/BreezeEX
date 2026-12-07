@@ -685,6 +685,12 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
                  new_target <= C256(temp) && new_target < ff_target;
     if (escape) {
         new_target = ff_target;
+        /* the fan on its way up from the minimum (a game starting: 23% ->
+         * 38% in 3 s): a target exactly where the curve's fan is expected
+         * let it fall back to the minimum for 4 s at a hot servo (log
+         * 10:40:56) as the integral had wound down; a little lower keeps it */
+        if (in->duty_pct > duty_f + 3 && cmin >= 0 && duty_f <= cmin + 3)
+            new_target -= FC_CTL_ESCAPE_BELOW_C256;
         cs->cooldown = FC_CTL_COOLDOWN_TICKS;
     } else if (cs->cooldown > 0) {
         cs->cooldown--;
