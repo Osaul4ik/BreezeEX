@@ -561,6 +561,14 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
          * before the unwound integral runs it over */
         target = hold - target > FC_PLATEAU_SLEW_C256 ? target + FC_PLATEAU_SLEW_C256 : hold;
         cs->plat_off = cs->plat_ts - target;
+    } else if (lift && in->duty_pct >= pct && target > ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C) &&
+               ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C) > want) {
+        /* the plateau's start with the fan still over the plateau fan: the
+         * walk below waits for the fan to fall under it, and the game's
+         * target far over the temp lets it fall to the minimum meanwhile;
+         * the target over the temp changes nothing, so it goes to a few
+         * degrees over it now, and the walk starts from there */
+        target = ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C);
     } else if (want > target && err < -FC_CTL_DEADBAND_PCT) {
         /* up only for too much fan: a target chasing the servo's temp up
          * leaves the fan on the console minimum */
@@ -591,6 +599,10 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
         if (!lift && !floor && in->duty_pct < pct - FC_PLATEAU_LAND_FAST_PCT && cs->stable_n >= 2 &&
             down < FC_PLATEAU_LAND_FAST_C256)
             down = FC_PLATEAU_LAND_FAST_C256;
+        if (lift && floor && target > ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C) &&
+            ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C) > want &&
+            target - (ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C)) > down)
+            down = target - (ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C));
         target = target - want > down ? target - down : want;
     }
     /* small moves are not written */

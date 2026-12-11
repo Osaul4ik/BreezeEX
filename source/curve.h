@@ -133,6 +133,7 @@
 #define FC_PLATEAU_UP_C256 64
 /* On the landing after a resume the remembered target is trusted: it only
  * comes down this much a tick (0.25 C), never the 1 C slew. */
+#define FC_PLATEAU_FLOOR_OVER_C 6 /* the plateau's target over the servo's temp at once, fan on the minimum */
 #define FC_PLATEAU_LAND_DOWN_C256 64
 #define FC_PLATEAU_LAND_FAST_C256 160 /* the landing's step with the fan far under, standing */
 #define FC_PLATEAU_LAND_FAST_PCT 8

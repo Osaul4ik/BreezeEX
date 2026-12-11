@@ -146,8 +146,10 @@ void *fc_control_loop(void *arg) {
     int logged_target = -1; /* the last target written to the log */
     int trace_left = 0;     /* ticks of trace lines still to write */
     int trace_temp = -1;    /* the temp a step is measured from */
+#if FC_PLATEAU_HOLD
     int fast_prev = -1;     /* the fast poll's reading before */
     int fast_last = -1;     /* the last temp the fast poll logged */
+#endif
     ctl_state cs;
     ctl_init(&cs);
 
@@ -178,6 +180,11 @@ void *fc_control_loop(void *arg) {
                 /* never down: a target dropped at once kicks the fan up */
                 if (t < FC_PLATEAU_HI_C || cs.ph.target < 0 || cs.target >= cs.ph.target)
                     continue;
+                /* one reading is noise at any height (a 73 among 67-70 put
+                 * the target back with the plateau still on: log 14:54:44,
+                 * the fan on the minimum for a second at 72 C) */
+                if (prev_t < FC_PLATEAU_HI_C)
+                    continue;
                 int put = cs.ph.target;
                 /* in the band under HI + hysteresis the plateau stays on and
                  * steers on; the target goes back from HI + hysteresis up.
@@ -190,8 +197,6 @@ void *fc_control_loop(void *arg) {
                     /* the fast reading is noisy (a menu's 64..70 C within a
                      * second): only two in a row at/over HI are a jump, and
                      * the lower of the two is the temp */
-                    if (prev_t < FC_PLATEAU_HI_C)
-                        continue;
                     /* under it by the plateau fan's worth at the learned
                      * gain (2..3 C): a degree let the fan fall from 31 % to
                      * the minimum for 3 s (log 11:02:01), the servo's temp
@@ -237,7 +242,12 @@ void *fc_control_loop(void *arg) {
             }
         } else
 #endif
+        {
+#if FC_PLATEAU_HOLD
+            fast_prev = -1; /* a plateau's first reading has no one before it */
+#endif
             sleep(1);
+        }
         if (!g_running)
             break;
 
@@ -400,7 +410,11 @@ void *fc_control_loop(void *arg) {
             } else if (rc == 0) {
                 /* On the plateau the target follows the servo's temperature
                  * down every fraction of a degree: only a real move is logged. */
+#if FC_PLATEAU_HOLD
                 int quiet = cs.plat_fast && abs(cs.target - logged_target) < 128;
+#else
+                int quiet = 0;
+#endif
                 if (changed && !quiet) {
                     logged_target = cs.target;
                     /* the servo's own temp too: the ICC steers from it, not
