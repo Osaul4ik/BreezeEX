@@ -84,6 +84,11 @@ typedef struct plateau_hold {
     int holding;
     int held_n; /* ticks of the current hold */
     int hi_run; /* consecutive ticks at/over HI while holding */
+    int st_n;   /* ticks of the hold (log only) */
+    int st_min; /* stats of the hold: ticks with the fan on the console minimum, */
+    int st_peak; /* its highest fan, */
+    int st_start; /* and the fan when it began (log only) */
+    int lo_n;   /* consecutive ticks under HI - ENTRY_C (the start waits for START_TICKS) */
 } plateau_hold;
 #endif
 
@@ -118,6 +123,8 @@ typedef struct ctl_state {
     int plat_ts;    /* plateau: the servo's temp, smoothed, 1/256 C, -1 none */
     int plat_off;   /* plateau: the target's offset under it, 1/256 C */
     int resume_n;   /* ticks left of the post-resume hold, 0 = none */
+    int land_low;   /* landing ticks with the fan on the minimum at a hot temp (log only) */
+    int land_peak;  /* the landing's highest fan (log only) */
     int gain_hold;  /* ticks left without gain learning after a landing */
 #endif
 } ctl_state;

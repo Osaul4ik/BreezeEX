@@ -53,9 +53,11 @@ static int jump_hist_c(const jump_hist *p) {
 
 #if FC_PLATEAU_HOLD
 static void plateau_hold_reset(plateau_hold *h) {
-    h->armed = h->hi_n = h->holding = h->held_n = 0;
+    h->armed = h->hi_n = h->holding = h->held_n = h->lo_n = 0;
     h->target = -1;
     h->settled = 0;
+    h->st_n = h->st_min = h->st_peak = 0;
+    h->st_start = -1;
 }
 
 /* One call per tick with the raw temp. 1 = the plateau fan is in charge;
@@ -79,13 +81,17 @@ static int plateau_hold_update(plateau_hold *h, int temp_raw, int log_on) {
      * load swung 62..72 C every 4 s (seen on the console) started and ended
      * it ten times in a minute, each end moving the target. */
     h->hi_run = h->holding && temp_raw >= FC_PLATEAU_HI_C ? h->hi_run + 1 : 0;
+    h->lo_n = temp_raw < FC_PLATEAU_HI_C - FC_PLATEAU_ENTRY_C ? h->lo_n + 1 : 0;
     int hold = h->armed && h->target >= 0;
     if (hold) {
         if (h->holding)
             hold = temp_raw < FC_PLATEAU_HI_C + FC_PLATEAU_EXIT_HYST_C &&
                    h->hi_run < FC_PLATEAU_EXIT_TICKS;
         else
-            hold = temp_raw < FC_PLATEAU_HI_C - FC_PLATEAU_ENTRY_C;
+            /* a dip of 3-4 s (a menu flick) is over before the fan could
+             * follow: the plateau's kick and the 5-6 s on the minimum after
+             * it were worse than the dip (log 20:18:57, 20:20:19) */
+            hold = h->lo_n >= FC_PLATEAU_START_TICKS;
     }
     if (hold) {
         if (++h->held_n == FC_PLATEAU_LOG_TICKS)
@@ -260,6 +266,23 @@ static void plateau_stage(ctl_state *cs, const ctl_input *in, tick *t) {
         if (cs->ph.held_n >= FC_PLATEAU_LOG_TICKS)
             PLOG(cs->plat_log, "ctl: plateau switched off after %d s", cs->ph.held_n);
         plateau_hold_reset(&cs->ph);
+    }
+    /* Log-only stats: how long the plateau left the fan on the console's
+     * minimum, and its peak (the 7 s holes and the 44 % kicks of the logs) */
+    if (t->plat_frozen) {
+        if (!t->was_holding) {
+            cs->ph.st_min = cs->ph.st_n = 0;
+            cs->ph.st_peak = in->duty_pct;
+            cs->ph.st_start = in->duty_pct;
+        }
+        cs->ph.st_n++;
+        if (in->cmin >= 0 && in->duty_pct >= 0 && in->duty_pct <= in->cmin + 1)
+            cs->ph.st_min++;
+        if (in->duty_pct > cs->ph.st_peak)
+            cs->ph.st_peak = in->duty_pct;
+    } else if (t->was_holding && cs->ph.held_n == 0 && cs->ph.st_n >= FC_PLATEAU_LOG_TICKS) {
+        PLOG(cs->plat_log, "ctl: plateau stats: fan %d%% at the start, peak %d%%, %d s on the minimum",
+             cs->ph.st_start, cs->ph.st_peak, cs->ph.st_min);
     }
     /* The game resumed and the fast poll did not catch it: the remembered
      * target goes back now, never down (a drop kicks the fan up; from a
@@ -661,9 +684,18 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
         int there = held >= FC_PLATEAU_RESUME_MIN_TICKS && cs->stable_n >= 3 &&
                     cs->servo_rise < FC_SERVO_RISE_C256 / 4 &&
                     abs(cs->desired - duty_f) <= FC_CTL_DEADBAND_PCT;
+        if (held == 0) {
+            cs->land_low = 0;
+            cs->land_peak = duty_f;
+        }
+        if (in->cmin >= 0 && duty_f <= in->cmin + 2 && t->temp_raw >= FC_PLATEAU_HI_C)
+            cs->land_low++;
+        if (duty_f > cs->land_peak)
+            cs->land_peak = duty_f;
         if (--cs->resume_n == 0 || there) {
-            PLOG(cs->plat_log, "ctl: resume landing done after %d s (fan %d%%, want %d%%)",
-                 held + 1, duty_f, cs->desired);
+            PLOG(cs->plat_log,
+                 "ctl: resume landing done after %d s (fan %d%%, want %d%%, peak %d%%, %d s on the minimum)",
+                 held + 1, duty_f, cs->desired, cs->land_peak, cs->land_low);
             cs->resume_n = 0;
             cs->cooldown = FC_CTL_FINE_COOLDOWN_TICKS;
         } else {

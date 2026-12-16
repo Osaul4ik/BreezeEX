@@ -408,6 +408,31 @@ static trace toggle_trace = {{{0, 40}, {20, 75}, {100, 75}, {103, 63}, {110, 63}
                               {122, 78}, {123, 63}, {131, 63}, {131.5, 78}, {143, 78},
                               {144, 63}, {151, 63}, {151.5, 78}, {200, 78}}, 15};
 
+/* A menu flick: the temp drops for 2 s and is back (log 20:18:57,
+ * 20:20:19). The plateau does not start (its kick would only add to the
+ * dip, which the servo follows on its own), and nothing goes over the curve. */
+static void t_flick(void) {
+    trace tr = {{{0, 40}, {20, 75}, {100, 75}, {101, 63}, {102.5, 63}, {103, 75}, {160, 75}}, 7};
+    sim_scen sc = {.points = user_curve, .points_count = USER_N, .name = "flick", .t_end = 160,
+                   .temp = trace_temp, .user = &tr, .plateau = 1, .plateau_pct = 30,
+                   .plateau_log = 1, .gain = 8, .ki = 0.5, .int_min = -30, .tau_temp = 1,
+                   .servo_off = 0.5, .noise = 1};
+    sim_result *r = run(&sc);
+    int held = 0, lo = 100, peak = 0;
+    for (int i = 0; i < r->ns; i++) {
+        if (r->s[i].t >= 99 && r->s[i].t < 130) {
+            held += r->s[i].hold;
+            if (r->s[i].duty < lo)
+                lo = r->s[i].duty;
+            if (r->s[i].duty > peak)
+                peak = r->s[i].duty;
+        }
+    }
+    printf("    plateau ticks %d, fan %d..%d%% (curve %d%%)\n", held, lo, peak, user_at(75));
+    CHECK(held == 0, "the plateau started on a 2 s dip (%d ticks)", held);
+    CHECK(peak <= user_at(75) + 8, "peak %d%% on the dip (curve %d%%)", peak, user_at(75));
+}
+
 static void t_toggle(void) {
     sim_scen sc = {.points = user_curve, .points_count = USER_N, .name = "toggle", .t_end = 200,
                    .temp = trace_temp, .user = &toggle_trace, .plateau = 1, .plateau_pct = 30,
@@ -542,6 +567,7 @@ static const test tests[] = {
     {"game at 67-70 C: no plateau flapping", t_game_at_hi},
     {"climb back after a pause: landing adds fan", t_climb_back},
     {"plateau stays on while the load swings across HI", t_flap},
+    {"menu flick: no plateau on a 2 s dip", t_flick},
     {"quick pause/resume toggling: the fan stays with the curve", t_toggle},
     {"fast poll catches the resume", t_fast_poll},
     {"a settled target is remembered, not a one-tick escape", t_settled_target_remembered},
