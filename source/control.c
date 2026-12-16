@@ -106,8 +106,14 @@ static int reset_seen(int c256, int tick) {
     s_reset_tick = tick;
     if (!gap || !fan_stock_ok(c256)) {
         if (s_other_tick < 0 || tick - s_other_tick >= OTHER_LOG_TICKS) {
-            fc_log("ctl: something else keeps setting the fan target (%d.%02dC)",
-                   c256 / 256, (c256 % 256) * 100 / 256);
+            /* the firmware's own value again within seconds is its pattern
+             * switching (the minimum 10 <-> 23 %, log 02:29), not a tool */
+            if (fan_stock_known() && c256 == fan_stock_c256())
+                fc_log("ctl: the console reset the fan target to %d.%02dC again", c256 / 256,
+                       (c256 % 256) * 100 / 256);
+            else
+                fc_log("ctl: something else keeps setting the fan target (%d.%02dC)",
+                       c256 / 256, (c256 % 256) * 100 / 256);
             s_other_tick = tick;
         }
         return 0;

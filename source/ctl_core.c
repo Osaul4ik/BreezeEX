@@ -811,6 +811,14 @@ static int steer_closed_loop(ctl_state *cs, const ctl_input *in, const tick *t) 
     new_target = jump_guard(cs, in, t, new_target);
 #endif
     new_target = clamp_target(new_target);
+    /* A target put up at once from far under the temp (53 -> 65.8 C with the
+     * game at 68, log 02:30:01) drops the fan to the minimum for 5 s: the
+     * servo answers the step with a kick against it. In steps, as the plateau's
+     * entry goes down in steps. Only while the old target is acting (under the
+     * servo's temp): above it nothing is done by it, and it may go up at once. */
+    if (cs->target >= 0 && cs->target < noop - C256(1) &&
+        new_target > cs->target + FC_CTL_UP_CAP_C256)
+        new_target = cs->target + FC_CTL_UP_CAP_C256;
 #if FC_PLATEAU_HOLD
     /* Plateau (see curve.h): remember the target while at/over HI, to put it
      * back when the temp returns there from the band. Only a settled one (the

@@ -408,6 +408,39 @@ static trace toggle_trace = {{{0, 40}, {20, 75}, {100, 75}, {103, 63}, {110, 63}
                               {122, 78}, {123, 63}, {131, 63}, {131.5, 78}, {143, 78},
                               {144, 63}, {151, 63}, {151.5, 78}, {200, 78}}, 15};
 
+/* A game starting from idle (log 02:30:01): the temp jumps from 53 to 68 C in a
+ * second, the target was far under it and the escape puts it up at once; with
+ * a servo that kicks against a setpoint step the fan fell to the minimum for
+ * 5 s at 68 C. The target goes up in steps and the fan stays up. */
+static void t_start(void) {
+    trace tr = {{{0, 45}, {20, 62}, {60, 62}, {61, 69}, {62, 70}, {120, 72}}, 6};
+    sim_scen sc = {.points = user_curve, .points_count = USER_N, .name = "start", .t_end = 120,
+                   .temp = trace_temp, .user = &tr, .plateau = 1, .plateau_pct = 30,
+                   .plateau_log = 1, .gain = 8, .ki = 0.5, .kd = 2, .int_min = -30, .tau_temp = 1,
+                   .servo_off = 0.5, .noise = 1};
+    if (getenv("SIM_KD"))
+        sc.kd = atof(getenv("SIM_KD"));
+    sim_result *r = run(&sc);
+    int low = 0, peak = 0;
+    for (int i = 0; i < r->ns; i++)
+        if (r->s[i].t >= 62 && r->s[i].t < 80) {
+            if (r->s[i].duty <= 26)
+                low++;
+            if (r->s[i].duty > peak)
+                peak = r->s[i].duty;
+        }
+    printf("    %d s at <= 26%% after the start (curve %d%%), peak %d%%\n", low, user_at(70), peak);
+    if (getenv("SIM_DUMP"))
+        for (int i = 0; i < r->ns; i++)
+            if (r->s[i].t > 58 && r->s[i].t < 85)
+                printf("  t %6.1f temp %d duty %d icc %.2f\n", r->s[i].t, r->s[i].temp,
+                       r->s[i].duty, r->s[i].icc_target / 256.0);
+    CHECK(low <= 3, "%d s at the minimum right after the start", low);
+    /* the surge from the idle target far under the temp is the servo's own
+     * (log: 37 %); only a runaway is caught here */
+    CHECK(peak <= user_at(70) + 25, "peak %d%% after the start (curve %d%%)", peak, user_at(70));
+}
+
 /* A menu flick: the temp drops for 2 s and is back (log 20:18:57,
  * 20:20:19). The plateau does not start (its kick would only add to the
  * dip, which the servo follows on its own), and nothing goes over the curve. */
@@ -569,6 +602,7 @@ static const test tests[] = {
     {"game at 67-70 C: no plateau flapping", t_game_at_hi},
     {"climb back after a pause: landing adds fan", t_climb_back},
     {"plateau stays on while the load swings across HI", t_flap},
+    {"game start from idle: the fan stays up", t_start},
     {"menu flick: no plateau on a 2 s dip", t_flick},
     {"quick pause/resume toggling: the fan stays with the curve", t_toggle},
     {"fast poll catches the resume", t_fast_poll},
