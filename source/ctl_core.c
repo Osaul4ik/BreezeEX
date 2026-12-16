@@ -133,13 +133,14 @@ static int median_duty(const int *v, int n) {
  * high gain needs under 1 C of excess for the duty it gives, so the excess
  * floor is low and `extra` (>= 4 %, above the 1 % duty resolution) is what
  * guards against noise. */
-static int gain_sample_x16(const fan_channel *c, int duty_pct, int floor_pct) {
+static int gain_sample_x16(const fan_channel *c, int duty_pct, int floor_pct, int *over_out) {
     if (c->target_c256 < 0 || c->temp_c256 < 0 || floor_pct < 0)
         return -1;
     int over = c->temp_c256 - c->target_c256; /* 1/256 C */
     int extra = duty_pct - floor_pct;         /* % */
     if (over < C256(1) / 4 || over > C256(15) || extra < 4 || duty_pct > 95)
         return -1;
+    *over_out = over;
     return (int)((int64_t)extra * 16 * 256 / over);
 }
 
@@ -155,6 +156,7 @@ void ctl_init(ctl_state *cs) {
     cs->duty_f = -1;
     cs->gain_x16 = FC_CTL_GAIN_DEF * 16;
     cs->gain_logged = cs->gain_x16;
+    cs->gain_p_x16 = cs->gain_x16;
     cs->servo_last = -1;
 #if FC_PLATEAU_HOLD
     plateau_hold_reset(&cs->ph);
@@ -401,9 +403,22 @@ static void learn_gain(ctl_state *cs, const ctl_input *in) {
 #endif
     if (in->tick % 2 != 0 || cs->stable_n < 2 || in->duty_pct < 0)
         return;
-    int g = gain_sample_x16(&in->c0, in->duty_pct, in->cmin);
+    int over = 0;
+    int g = gain_sample_x16(&in->c0, in->duty_pct, in->cmin, &over);
     if (g < 0)
         return;
+    if (over >= C256(FC_CTL_GAIN_P_OVER_C)) {
+        int gp = g;
+        if (gp > cs->gain_p_x16 * 3 / 2)
+            gp = cs->gain_p_x16 * 3 / 2;
+        if (gp < cs->gain_p_x16 * 2 / 3)
+            gp = cs->gain_p_x16 * 2 / 3;
+        cs->gain_p_x16 += (gp - cs->gain_p_x16) / 4;
+        if (cs->gain_p_x16 < FC_CTL_GAIN_MIN * 16)
+            cs->gain_p_x16 = FC_CTL_GAIN_MIN * 16;
+        if (cs->gain_p_x16 > FC_CTL_GAIN_MAX * 16)
+            cs->gain_p_x16 = FC_CTL_GAIN_MAX * 16;
+    }
     /* a sample is noisy (the servo's temp swings 2 C a second): one far from
      * the learned gain moves it by no more than a half either way, a lone
      * 23 %/C among 10-13 (log 14:49:22) did not read the ICC, and a gain

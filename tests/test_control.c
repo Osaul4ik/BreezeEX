@@ -438,6 +438,8 @@ static void t_toggle(void) {
                    .temp = trace_temp, .user = &toggle_trace, .plateau = 1, .plateau_pct = 30,
                    .plateau_log = 1, .gain = 8, .ki = 0.5, .int_min = -30, .tau_temp = 1,
                    .servo_off = 0.5, .noise = 1};
+    if (getenv("SIM_KD"))
+        sc.kd = atof(getenv("SIM_KD"));
     sim_result *r = run(&sc);
     static const double res[3] = {110.5, 131.5, 151.5};
     double low = 0, worst = 100;

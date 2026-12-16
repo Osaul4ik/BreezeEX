@@ -54,6 +54,7 @@
  * console (see learn_gain in control.c) and starts from the value the steps
  * were originally tuned for (~8 %/C near the operating point). */
 #define FC_CTL_GAIN_DEF 8
+#define FC_CTL_GAIN_P_OVER_C 1.5 /* a sample for the P gain needs this much excess (C) */
 #define FC_CTL_GAIN_MIN 3
 #define FC_CTL_GAIN_MAX 25
 /* Jump guard. Pausing a game or opening a menu drops the temp ~10 C and
@@ -133,6 +134,8 @@
 #define FC_PLATEAU_UP_C256 64
 /* On the landing after a resume the remembered target is trusted: it only
  * comes down this much a tick (0.25 C), never the 1 C slew. */
+#define FC_PLATEAU_BAND_STEP_C256 768 /* the band's target up by at most 3 C a write */
+#define FC_PLATEAU_BAND_GAP 5 /* fast readings (0.5 s) between two of its writes */
 #define FC_PLATEAU_START_TICKS 3 /* the plateau starts after this many ticks under HI - ENTRY_C */
 #define FC_PLATEAU_ENTRY_STEP_C256 768 /* the entry's biggest step down, 3 C */
 #define FC_PLATEAU_FLOOR_OVER_C 6 /* the plateau's target over the servo's temp at once, fan on the minimum */

@@ -61,18 +61,25 @@ static void trace_tick(const ctl_state *cs, const ctl_input *in, const fan_sampl
     c256_str(tg, sizeof tg, in->c0.target_c256);
     c256_str(rb, sizeof rb, readback);
     c256_str(nt, sizeof nt, cs->target);
+    /* the guard's flag stays set through the plateau and the landing, which
+     * do not run it: shown only when it is in charge */
+    const char *guard_s = cs->guard_on ? "G" : "";
+#if FC_PLATEAU_HOLD
+    if (cs->plat_fast || cs->resume_n > 0)
+        guard_s = "";
+#endif
     int ch_pct = in->c0.duty_q10 >= 0 ? (in->c0.duty_q10 * 100 + 512) / 1024 : -1;
     fc_log("trace: cpu %d soc %d | servo %s%s tgt %s ask %d%% | fan %d%% f %d%% want %d%% min %d%% | "
-           "held %s now %s%s | gain %d.%d | %s%s%s%s",
+           "held %s now %s%s | gain %d.%d (p %d.%d) | %s%s%s%s",
            s->cpu_c, s->soc_c, sv, fresh ? "" : "*", tg, ch_pct, s->duty_pct, cs->duty_f,
            cs->desired, in->cmin, rb, nt, wrote ? "!" : "", cs->gain_x16 / 16,
-           (cs->gain_x16 % 16) * 10 / 16,
+           (cs->gain_x16 % 16) * 10 / 16, cs->gain_p_x16 / 16, (cs->gain_p_x16 % 16) * 10 / 16,
 #if FC_PLATEAU_HOLD
            cs->ph.holding ? "P" : "", cs->resume_n > 0 ? "L" : "",
 #else
            "", "",
 #endif
-           cs->dip_hold > 0 ? "D" : "", cs->guard_on ? "G" : "");
+           cs->dip_hold > 0 ? "D" : "", guard_s);
 }
 
 /* Stock learning. The firmware loads its own channel-0 target (91 C on a
@@ -148,7 +155,8 @@ void *fc_control_loop(void *arg) {
     int trace_temp = -1;    /* the temp a step is measured from */
 #if FC_PLATEAU_HOLD
     int fast_prev = -1;     /* the fast poll's reading before */
-    int fast_last = -1;     /* the last temp the fast poll logged */
+    int fast_n = 0;         /* the fast poll's reading count, for spacing the band's writes */
+    int band_n = -1000;     /* ... and the reading of the band's last write */
 #endif
     ctl_state cs;
     ctl_init(&cs);
@@ -168,13 +176,21 @@ void *fc_control_loop(void *arg) {
              * second, for one second. At/over HI (the game resumed) the
              * remembered target goes back at once, before the ICC answers
              * the jump with a fan spike; the full tick below follows. */
+            int fl_n = 0, fl_lo = 0, fl_hi = 0, fl_last = 0;
             for (int i = 0; i < FC_PLATEAU_FAST_HZ && g_running; i++) {
                 usleep(1000000 / FC_PLATEAU_FAST_HZ);
                 int t = fan_read_temp_c();
-                /* the climb back, as the fast poll sees it */
-                if (t >= FC_PLATEAU_HI_C - 6 && t != fast_last)
-                    fc_log("fast: %dC", t);
-                fast_last = t;
+                fast_n++;
+                /* the climb back, as the fast poll sees it: one line a
+                 * second (lowest, highest, last) after the loop */
+                if (t >= FC_PLATEAU_HI_C - 6) {
+                    if (fl_n == 0 || t < fl_lo)
+                        fl_lo = t;
+                    if (fl_n == 0 || t > fl_hi)
+                        fl_hi = t;
+                    fl_last = t;
+                    fl_n++;
+                }
                 int prev_t = fast_prev;
                 fast_prev = t;
                 /* never down: a target dropped at once kicks the fan up */
@@ -205,8 +221,8 @@ void *fc_control_loop(void *arg) {
                     app_lock(st);
                     int pp = st->cfg.plateau_pct, cm = st->console_min;
                     app_unlock(st);
-                    if (cs.gain_x16 > 0 && cm >= 0 && pp > cm)
-                        off = (pp - cm) * 256 * 16 / cs.gain_x16;
+                    if (cs.gain_p_x16 > 0 && cm >= 0 && pp > cm)
+                        off = (pp - cm) * 256 * 16 / cs.gain_p_x16;
                     if (off < 512)
                         off = 512; /* the servo reads 1-2 C under the CPU's */
                     if (off > 768)
@@ -216,6 +232,15 @@ void *fc_control_loop(void *arg) {
                         put = cs.ph.target;
                     if (put <= cs.target + 128)
                         continue;
+                    /* the target up by 7 C at once dropped the fan to the
+                     * minimum for 5 s with the temp at 70-72 C (log 02:00:25):
+                     * the servo answers a step with a kick against it, as it
+                     * does for a step down. In steps, spaced. */
+                    if (fast_n - band_n < FC_PLATEAU_BAND_GAP)
+                        continue;
+                    if (put - cs.target > FC_PLATEAU_BAND_STEP_C256)
+                        put = cs.target + FC_PLATEAU_BAND_STEP_C256;
+                    band_n = fast_n;
                 }
                 int still_on, rc = 0;
                 app_lock(st);
@@ -240,6 +265,8 @@ void *fc_control_loop(void *arg) {
                 if (!band)
                     break;
             }
+            if (fl_n > 0)
+                fc_log("fast: %d-%dC, last %dC (%d readings)", fl_lo, fl_hi, fl_last, fl_n);
         } else
 #endif
         {

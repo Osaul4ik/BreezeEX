@@ -106,6 +106,9 @@ typedef struct ctl_state {
     int dip_hold;
     int gain_x16; /* ICC gain, learned, 1/16 %/C */
     int gain_logged;
+    int gain_p_x16; /* the same from samples with the servo 1.5 C or more over its target only:
+                     * nearer the servo's own P gain (the one above drifts up at a steady fan,
+                     * where the excess is small); the plateau band's offset uses it */
     int stable_n; /* ticks the duty has held within 1 % */
     int plat_log; /* log the plateau (the config's plateau_log), set by control.c */
     int servo_last;  /* channel 0's temp as last seen, 1/256 C, -1 none */
