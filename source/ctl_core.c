@@ -568,7 +568,10 @@ static int steer_hold(ctl_state *cs, const ctl_input *in, const tick *t, int pct
          * target far over the temp lets it fall to the minimum meanwhile;
          * the target over the temp changes nothing, so it goes to a few
          * degrees over it now, and the walk starts from there */
-        target = ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C);
+        int goal = ts_hi + C256(FC_PLATEAU_FLOOR_OVER_C);
+        /* in steps: one big step down kicks the fan up 12 % (log 16:10:37,
+         * 16:12:44) */
+        target = target - goal > FC_PLATEAU_ENTRY_STEP_C256 ? target - FC_PLATEAU_ENTRY_STEP_C256 : goal;
     } else if (want > target && err < -FC_CTL_DEADBAND_PCT) {
         /* up only for too much fan: a target chasing the servo's temp up
          * leaves the fan on the console minimum */
